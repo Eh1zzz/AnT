@@ -1,24 +1,31 @@
 import { useState } from 'react';
-import { Link, NavLink, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ShoppingBag, X, Menu } from 'lucide-react';
 import { useCart }  from '../../context/CartContext';
+import { useAuth }  from '../../context/AuthContext';
+import { CATEGORIES } from '../../constants/categories';
 
+// Rendered from the shared category list so the nav, footer and shop filters can never disagree again.
 const LINKS = [
-  { to: '/shop',          label: 'Shop'     },
-  { to: '/shop?category=boss',   label: 'Boss'   },
-  { to: '/shop?category=baddie',   label: 'Baddie'   },
-  { to: '/shop?category=ankara',   label: 'Ankara'   },
-  { to: '/shop?category=refined',label: 'Refined'},
-  { to: '/shop?category=raw',   label: 'Raw'   },
-  { to: '/shop?category=accessories',   label: 'Accessories'   },
-  { to: '/shop?category=custom',   label: 'Custom'   },
+  { to: '/shop', label: 'Shop', category: '' },
+  ...CATEGORIES.map((c) => ({ to: `/shop?category=${c.id}`, label: c.label, category: c.id as string })),
 ];
 
 export function Navbar() {
   const { totalItems, setIsOpen } = useCart();
+  const { user, logout } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
   const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const [searchParams] = useSearchParams();
+
+  // NavLink only compares the path, which made every /shop?… link look active at once.
+  const currentCategory = searchParams.get('category') ?? '';
+  const preorderOnly = searchParams.get('preorder') === 'true';
+  const isActive = (category: string) => pathname === '/shop' && !preorderOnly && currentCategory === category;
+
+  const signOut = () => { logout(); setMobileOpen(false); navigate('/'); };
 
   return (
     <>
@@ -29,20 +36,27 @@ export function Navbar() {
             AnT
           </Link>
 
-          {/* Desktop nav */}
-          <nav className="hidden md:flex items-center gap-8">
-            {LINKS.map(l => (
-              <NavLink key={l.to} to={l.to}
-                className={({ isActive }) =>
-                  `tag transition-colors ${isActive ? 'text-white' : 'hover:text-white/70'}`
-                }>
+          {/* Desktop nav (hamburger below lg: eight categories don't fit at tablet widths) */}
+          <nav className="hidden lg:flex items-center gap-6" aria-label="Main">
+            {LINKS.map((l) => (
+              <Link key={l.to} to={l.to}
+                aria-current={isActive(l.category) ? 'page' : undefined}
+                className={`tag transition-colors ${isActive(l.category) ? 'text-white' : 'hover:text-white/70'}`}>
                 {l.label}
-              </NavLink>
+              </Link>
             ))}
           </nav>
 
           {/* Right actions */}
           <div className="flex items-center gap-4">
+            {user ? (
+              <>
+                <Link to="/orders" className="hidden lg:inline tag hover:text-white transition-colors">Orders</Link>
+                <button onClick={signOut} className="hidden lg:inline tag hover:text-white transition-colors">Sign out</button>
+              </>
+            ) : (
+              <Link to="/login" className="hidden lg:inline tag hover:text-white transition-colors">Sign in</Link>
+            )}
             <button
               onClick={() => setIsOpen(true)}
               className="relative p-1 hover:opacity-70 transition-opacity"
@@ -56,7 +70,12 @@ export function Navbar() {
               )}
             </button>
             {/* Mobile hamburger */}
-            <button className="md:hidden p-1" onClick={() => setMobileOpen(v => !v)}>
+            <button
+              className="lg:hidden p-1"
+              onClick={() => setMobileOpen((v) => !v)}
+              aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={mobileOpen}
+            >
               {mobileOpen ? <X size={18} strokeWidth={1.5} /> : <Menu size={18} strokeWidth={1.5} />}
             </button>
           </div>
@@ -67,12 +86,12 @@ export function Navbar() {
       <AnimatePresence>
         {mobileOpen && (
           <motion.div
-            className="fixed inset-0 z-20 bg-black pt-[60px] flex flex-col px-6"
+            className="fixed inset-0 z-20 bg-black pt-[60px] flex flex-col px-6 overflow-y-auto"
             initial={{ opacity: 0, y: -20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
             transition={{ duration: 0.2 }}
           >
-            <nav className="flex flex-col gap-0 mt-6 border-t border-white/10">
-              {LINKS.map(l => (
+            <nav className="flex flex-col gap-0 mt-6 border-t border-white/10" aria-label="Mobile">
+              {LINKS.map((l) => (
                 <button key={l.to}
                   onClick={() => { navigate(l.to); setMobileOpen(false); }}
                   className="text-left heading-lg py-5 border-b border-white/10 hover:text-white/60 transition-colors"
@@ -80,6 +99,17 @@ export function Navbar() {
                   {l.label}
                 </button>
               ))}
+              {user ? (
+                <>
+                  <button onClick={() => { navigate('/orders'); setMobileOpen(false); }}
+                    className="text-left heading-lg py-5 border-b border-white/10 hover:text-white/60 transition-colors">Orders</button>
+                  <button onClick={signOut}
+                    className="text-left heading-lg py-5 border-b border-white/10 hover:text-white/60 transition-colors">Sign out</button>
+                </>
+              ) : (
+                <button onClick={() => { navigate('/login'); setMobileOpen(false); }}
+                  className="text-left heading-lg py-5 border-b border-white/10 hover:text-white/60 transition-colors">Sign in</button>
+              )}
             </nav>
           </motion.div>
         )}

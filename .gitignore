@@ -1,12 +1,16 @@
-node_modules
-AnT.txt
-appFlow.txt
-package.json
-package-lock.json
-.gitignore
-.github
-.env **
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+# dependencies & build output
+node_modules/
+dist/
+
+# secrets — never commit real env files (the *.example templates ARE committed)
+.env
+.env.*
+!.env.example
+
+# logs / OS noise
+*.log
+.DS_Store
+Thumbs.db
+
+# NOTE: package.json and package-lock.json must be COMMITTED (hosts build from them).
+# NOTE: .github/ must be committed too, if you add CI workflows.

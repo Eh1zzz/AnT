@@ -1,72 +1,59 @@
 import { Request, Response, NextFunction } from 'express';
 import { OrderModel }    from '../models/Order';
-import { ProductModel }  from '../models/Product';
 import { UserModel }     from '../models/User';
 import { AppError }      from '../middleware/errorHandler';
-import { initializePayment, verifyPayment, validateWebhookSignature, generateReference } from '../utils/paystack';
+import { initializePayment, validateWebhookSignature, generateReference } from '../utils/paystack';
+import { settleOrder }   from '../services/payments';
+import { parseCartItems, parseShipping } from '../utils/validate';
+import { safeError }     from '../utils/safeError';
 import { env }           from '../config/env';
 import { logger }        from '../utils/logger';
 
+const MAX_OPEN_ORDERS = 5;   // unpaid orders hold stock; cap how many one account can hold at once
+
 export const orderController = {
-  /** POST /api/orders/initiate  — Creates order row and returns Paystack auth URL */
+  /** POST /api/orders/initiate — validates the cart, reserves stock, returns the Paystack checkout URL */
   async initiate(req: Request, res: Response, next: NextFunction) {
     try {
-      const { shipping_address, items } = req.body as {
-        shipping_address: string;
-        items: { variant_id: number; quantity: number }[];
-      };
-      if (!shipping_address || !items?.length)
-        throw new AppError('shipping_address and items are required', 400);
-
-      // Validate stock and compute total server-side
-      let total = 0;
-      const enrichedItems: { variant_id: number; quantity: number; price_at_purchase: number }[] = [];
-
-      for (const item of items) {
-        const variant = await ProductModel.findVariantById(item.variant_id);
-        if (!variant) throw new AppError(`Variant ${item.variant_id} not found`, 404);
-        if (variant.stock_quantity < item.quantity && !await isPreorder(variant.product_id))
-          throw new AppError(`Insufficient stock for variant ${variant.sku}`, 400);
-
-        const product = await ProductModel.findById(variant.product_id);
-        if (!product) throw new AppError(`Product not found`, 404);
-
-        const linePrice = Number(product.base_price);
-        total += linePrice * item.quantity;
-        enrichedItems.push({ variant_id: item.variant_id, quantity: item.quantity, price_at_purchase: linePrice });
-      }
-
-      const reference = generateReference();
-      const orderId   = await OrderModel.create({
-        user_id:          req.user!.id,
-        total_amount:     total,
-        payment_reference: reference,
-        shipping_address,
-        items: enrichedItems,
-      });
+      const lines    = parseCartItems(req.body?.items);
+      const shipping = parseShipping(req.body);
 
       const user = await UserModel.findById(req.user!.id);
-      const paystackRes = await initializePayment({
-        email:        user!.email,
-        amount:       Math.round(total * 100), // kobo
-        reference,
-        callback_url: `${env.clientUrl}/order-confirmation?ref=${reference}`,
-        metadata:     { order_id: orderId, user_id: req.user!.id },
-      });
+      if (!user) throw new AppError('Account not found. Please sign in again.', 401);
+
+      if ((await OrderModel.countOpenForUser(user.id)) >= MAX_OPEN_ORDERS)
+        throw new AppError('You have several unpaid orders in progress. Complete payment, or wait a few minutes, then try again.', 429);
+
+      const reference = generateReference();
+      // Prices + totals come from the database inside the transaction; nothing numeric is taken from the client.
+      const { orderId, total } = await OrderModel.create(user.id, shipping, reference, lines, env.orderHoldMinutes);
+
+      let checkoutUrl: string;
+      try {
+        const ps = await initializePayment({
+          email:        user.email,
+          amount:       Math.round(total * 100),   // kobo
+          currency:     'NGN',
+          reference,
+          callback_url: `${env.clientUrl}/order-confirmation?ref=${reference}`,
+          metadata:     { order_id: orderId, user_id: user.id },
+        });
+        checkoutUrl = ps.authorization_url;
+      } catch (err) {
+        logger.error('Paystack initialize failed', safeError(err));
+        await OrderModel.cancelUnpaid(orderId).catch((e) => logger.error('Could not release stock after failed init', safeError(e)));
+        if (err instanceof AppError) throw err;
+        throw new AppError('Could not start payment. Please try again.', 502);
+      }
 
       res.status(201).json({
         success: true,
-        data: {
-          order_id:          orderId,
-          reference,
-          total_amount:      total,
-          authorization_url: paystackRes.authorization_url,
-        },
+        data: { order_id: orderId, reference, total_amount: total, authorization_url: checkoutUrl },
       });
     } catch (err) { next(err); }
   },
 
-  /** GET /api/orders  — Authenticated user's own orders */
+  /** GET /api/orders — the signed-in user's own orders */
   async myOrders(req: Request, res: Response, next: NextFunction) {
     try {
       const orders = await OrderModel.findByUser(req.user!.id);
@@ -87,45 +74,52 @@ export const orderController = {
     } catch (err) { next(err); }
   },
 
-  /** POST /api/orders/webhook  — Paystack payment webhook (raw body required) */
+  /**
+   * POST /api/orders/webhook — Paystack calls this (server → server).
+   * req.body is a raw Buffer here (see server.ts), which is what the signature is computed over.
+   */
   async webhook(req: Request, res: Response) {
-    const sig = req.headers['x-paystack-signature'] as string | undefined;
-    if (!validateWebhookSignature(JSON.stringify(req.body), sig)) {
+    const raw = req.body as unknown;
+    const signature = req.headers['x-paystack-signature'] as string | undefined;
+    if (!Buffer.isBuffer(raw) || !validateWebhookSignature(raw, signature)) {
       res.sendStatus(401);
       return;
     }
-    const { event, data } = req.body;
-    logger.info('Paystack webhook:', event, data?.reference);
+
+    let event: { event?: string; data?: { reference?: unknown } };
+    try { event = JSON.parse(raw.toString('utf8')); } catch { res.sendStatus(400); return; }
+
+    const reference = event?.data?.reference;
+    if (typeof reference !== 'string') { res.sendStatus(200); return; }   // an event we don't act on
 
     try {
-      if (event === 'charge.success') {
-        const verified = await verifyPayment(data.reference);
-        if (verified) {
-          await OrderModel.markPaid(data.reference);
-          logger.info('Order marked paid:', data.reference);
-        }
-      } else if (event === 'charge.failed') {
-        await OrderModel.markFailed(data.reference);
-      }
+      logger.info('Paystack webhook:', event.event, reference);
+      if (event.event === 'charge.success') await settleOrder(reference);
+      else if (event.event === 'charge.failed') await OrderModel.cancelUnpaidByReference(reference);
+      res.sendStatus(200);
     } catch (err) {
-      logger.error('Webhook processing error:', err);
+      logger.error('Webhook processing failed', safeError(err));
+      // 4xx-style problems (e.g. amount mismatch) are permanent: retrying won't help, we've logged them.
+      // Anything else is transient: answer 5xx so Paystack retries instead of the payment being lost.
+      res.sendStatus(err instanceof AppError && err.statusCode < 500 ? 200 : 500);
     }
-    res.sendStatus(200);
   },
 
-  /** GET /api/orders/verify/:reference  — Frontend polls after Paystack redirect */
+  /**
+   * GET /api/orders/verify/:reference — the confirmation page polls this.
+   * If the order is still unpaid it reconciles with Paystack right now, so the page doesn't depend on webhook timing.
+   */
   async verify(req: Request, res: Response, next: NextFunction) {
     try {
-      const order = await OrderModel.findByReference(req.params.reference);
-      if (!order) throw new AppError('Order not found', 404);
-      if (order.user_id !== req.user!.id) throw new AppError('Forbidden', 403);
+      let order = await OrderModel.findByReference(req.params.reference);
+      if (!order || order.user_id !== req.user!.id) throw new AppError('Order not found', 404);
+
+      if (order.payment_status === 'unpaid') {
+        try { order = (await settleOrder(req.params.reference)) as typeof order; }
+        catch (err) { logger.warn('verify: could not reconcile yet', safeError(err)); }
+      }
       const items = await OrderModel.getItems(order.id);
       res.json({ success: true, data: { ...order, items } });
     } catch (err) { next(err); }
   },
 };
-
-async function isPreorder(productId: number): Promise<boolean> {
-  const p = await ProductModel.findById(productId);
-  return p?.is_preorder ?? false;
-}

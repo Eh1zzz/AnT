@@ -1,6 +1,7 @@
 import mysql from 'mysql2/promise';
 import { env } from './env';
 import { logger } from '../utils/logger';
+import { safeError } from '../utils/safeError';
 
 export const pool = mysql.createPool({
   host:               env.db.host,
@@ -12,6 +13,7 @@ export const pool = mysql.createPool({
   connectionLimit:    10,
   queueLimit:         0,
   timezone:           '+00:00',
+  decimalNumbers:     true,   // DECIMAL → number (the TypeScript types already assume this)
 });
 
 export async function testConnection(): Promise<void> {
@@ -21,7 +23,7 @@ export async function testConnection(): Promise<void> {
     conn.release();
     logger.info('MySQL connection pool established');
   } catch (err) {
-    logger.error('MySQL connection failed:', err);
+    logger.error('MySQL connection failed:', safeError(err));
     throw err;
   }
 }

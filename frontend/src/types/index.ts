@@ -1,3 +1,5 @@
+import type { CategoryId } from '../constants/categories';
+
 export interface User {
   id: number; first_name: string; last_name: string;
   email: string; phone_number?: string; role: 'customer'|'admin'; created_at: string;
@@ -9,7 +11,7 @@ export interface ProductVariant {
 export interface Product {
   id: number; name: string; slug: string; description: string;
   base_price: number; is_preorder: boolean;
-  category: 'refined'|'raw'|'ankara';
+  category: CategoryId;
   image_url?: string; created_at: string; variants: ProductVariant[];
 }
 export interface CartItem { product: Product; variant: ProductVariant; quantity: number; }
@@ -25,7 +27,7 @@ export interface Order {
   order_status: 'pending'|'processing'|'shipped'|'delivered'|'cancelled';
   payment_status: 'unpaid'|'paid'|'failed';
   payment_reference?: string; shipping_address: string;
-  created_at: string; items?: OrderItem[];
+  expires_at?: string | null; created_at: string; items?: OrderItem[];
 }
 export interface ApiResponse<T> { success: boolean; data?: T; message?: string; error?: string; }
 export interface AuthResponse { token: string; user: User; }

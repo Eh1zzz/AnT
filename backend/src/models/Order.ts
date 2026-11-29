@@ -1,10 +1,13 @@
-import { query, queryOne, execute } from '../config/db';
+import { pool, query, queryOne, execute } from '../config/db';
+import { createOrderWithReservation, cancelUnpaidOrder } from './orderTx';
+import type { CartLine } from '../utils/validate';
 
 export interface Order {
   id: number; user_id: number; total_amount: number;
   order_status: 'pending'|'processing'|'shipped'|'delivered'|'cancelled';
   payment_status: 'unpaid'|'paid'|'failed';
   payment_reference?: string; shipping_address: string; created_at: string;
+  expires_at?: string | null;
   items?: OrderItem[];
 }
 export interface OrderItem {
@@ -12,40 +15,38 @@ export interface OrderItem {
   quantity: number; price_at_purchase: number;
   variant_sku?: string; product_name?: string; size?: string; color?: string;
 }
-export interface CreateOrderPayload {
-  user_id: number; total_amount: number;
-  payment_reference: string; shipping_address: string;
-  items: { variant_id: number; quantity: number; price_at_purchase: number }[];
-}
 
 export const OrderModel = {
-  create: async (payload: CreateOrderPayload): Promise<number> => {
-    const conn = await (await import('../config/db')).pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      const [orderResult] = await conn.execute<import('mysql2').ResultSetHeader>(
-        'INSERT INTO orders (user_id,total_amount,payment_reference,shipping_address) VALUES (?,?,?,?)',
-        [payload.user_id, payload.total_amount, payload.payment_reference, payload.shipping_address]
-      );
-      const orderId = orderResult.insertId;
-      for (const item of payload.items) {
-        await conn.execute(
-          'INSERT INTO order_items (order_id,variant_id,quantity,price_at_purchase) VALUES (?,?,?,?)',
-          [orderId, item.variant_id, item.quantity, item.price_at_purchase]
-        );
-        await conn.execute(
-          'UPDATE product_variants SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
-          [item.quantity, item.variant_id, item.quantity]
-        );
-      }
-      await conn.commit();
-      return orderId;
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
+  /** Validates stock, prices the cart from the DB and reserves stock — all in one transaction. */
+  create: async (userId: number, shipping: string, reference: string, lines: CartLine[], holdMinutes: number) =>
+    createOrderWithReservation(await pool.getConnection(), { userId, shipping, reference, lines, holdMinutes }),
+
+  /** Cancels an unpaid+pending order and restores its stock. Returns false if it was no longer cancellable. */
+  cancelUnpaid: async (orderId: number) => cancelUnpaidOrder(await pool.getConnection(), orderId),
+
+  cancelUnpaidByReference: async (reference: string) => {
+    const order = await OrderModel.findByReference(reference);
+    return order ? OrderModel.cancelUnpaid(order.id) : false;
+  },
+
+  /** Orders that are holding stock but haven't been paid yet (used to cap abuse per account). */
+  countOpenForUser: async (userId: number): Promise<number> => {
+    const row = await queryOne<{ n: number | string }>(
+      "SELECT COUNT(*) AS n FROM orders WHERE user_id = ? AND payment_status = 'unpaid' AND order_status = 'pending'",
+      [userId],
+    );
+    return Number(row?.n ?? 0);
+  },
+
+  findExpiredUnpaidIds: async (limit = 50): Promise<number[]> => {
+    const n = Math.max(1, Math.min(500, Math.trunc(limit)));      // integer, inlined (LIMIT ? is unreliable with prepared statements)
+    const rows = await query<{ id: number }>(
+      `SELECT id FROM orders
+        WHERE payment_status = 'unpaid' AND order_status = 'pending'
+          AND expires_at IS NOT NULL AND expires_at < UTC_TIMESTAMP()
+        ORDER BY id LIMIT ${n}`,
+    );
+    return rows.map((r) => r.id);
   },
 
   findByReference: (ref: string) =>
@@ -64,18 +65,25 @@ export const OrderModel = {
        JOIN product_variants pv ON oi.variant_id = pv.id
        JOIN products p ON pv.product_id = p.id
        WHERE oi.order_id = ?`,
-      [orderId]
+      [orderId],
     ),
 
+  /** Guarded: only moves unpaid+pending → paid+processing, so a late/duplicate webhook can't regress a shipped order. */
   markPaid: (reference: string) =>
     execute(
-      "UPDATE orders SET payment_status='paid', order_status='processing' WHERE payment_reference=?",
-      [reference]
+      `UPDATE orders SET payment_status = 'paid', order_status = 'processing'
+        WHERE payment_reference = ? AND payment_status = 'unpaid' AND order_status = 'pending'`,
+      [reference],
     ),
 
-  markFailed: (reference: string) =>
-    execute("UPDATE orders SET payment_status='failed' WHERE payment_reference=?", [reference]),
+  /** A successful charge arrived for an order we had already released: flag it (paid + cancelled) for manual action. */
+  markLatePayment: (reference: string) =>
+    execute(
+      `UPDATE orders SET payment_status = 'paid'
+        WHERE payment_reference = ? AND payment_status = 'failed' AND order_status = 'cancelled'`,
+      [reference],
+    ),
 
   updateStatus: (id: number, status: Order['order_status']) =>
-    execute('UPDATE orders SET order_status=? WHERE id=?', [status, id]),
+    execute('UPDATE orders SET order_status = ? WHERE id = ?', [status, id]),
 };

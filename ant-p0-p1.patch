@@ -1,0 +1,3277 @@
+diff --git a/.gitignore b/.gitignore
+index 90c96e4..aeb9574 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,12 +1,16 @@
+-node_modules
+-AnT.txt
+-appFlow.txt
+-package.json
+-package-lock.json
+-.gitignore
+-.github
+-.env **
+-.env.local
+-.env.development.local
+-.env.test.local
+-.env.production.local
++# dependencies & build output
++node_modules/
++dist/
++
++# secrets — never commit real env files (the *.example templates ARE committed)
++.env
++.env.*
++!.env.example
++
++# logs / OS noise
++*.log
++.DS_Store
++Thumbs.db
++
++# NOTE: package.json and package-lock.json must be COMMITTED (hosts build from them).
++# NOTE: .github/ must be committed too, if you add CI workflows.
+diff --git a/backend/.env.example b/backend/.env.example
+index a61f18f..5dc778d 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -1,24 +1,32 @@
++# Copy to backend/.env  (this is the ONLY .env the API reads). Never commit the real file.
++
+ # Server
+ PORT=4000
+ NODE_ENV=development
++# Number of reverse-proxy hops in front of the API (Render/Railway/nginx = 1). Defaults: 1 in production, 0 locally.
++# TRUST_PROXY=1
+ 
+-# MySQL
++# MySQL (use a least-privilege user in production, not root)
+ DB_HOST=localhost
+ DB_PORT=3306
+ DB_USER=root
+ DB_PASSWORD=your_password
+ DB_NAME=ant_ecommerce
+ 
+-# JWT
+-JWT_SECRET=change_this_to_a_64_char_random_secret
++# JWT — REQUIRED, min 32 chars. The API refuses to start without it.
++# Generate one:  node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"
++JWT_SECRET=
+ JWT_EXPIRES_IN=7d
+ 
+-# Paystack
++# Paystack (required in production). Test keys locally.
+ PAYSTACK_SECRET_KEY=sk_test_xxxxxxxxxxxxxxxxxxxx
+ PAYSTACK_PUBLIC_KEY=pk_test_xxxxxxxxxxxxxxxxxxxx
+ 
+-# Frontend URL (for CORS)
++# Exact frontend origin (CORS + Paystack callback). Required in production, e.g. https://www.yourdomain.com
+ CLIENT_URL=http://localhost:5173
+ 
++# How long an unpaid checkout keeps its stock reserved (minutes, 10–1440)
++ORDER_HOLD_MINUTES=30
++
+ # WhatsApp Business (optional)
+ WHATSAPP_NUMBER=2348XXXXXXXXX
+diff --git a/backend/package.json b/backend/package.json
+index 0b4e661..1b33288 100644
+--- a/backend/package.json
++++ b/backend/package.json
+@@ -6,7 +6,8 @@
+   "scripts": {
+     "dev": "tsx watch src/server.ts",
+     "build": "tsc",
+-    "start": "node dist/server.js"
++    "start": "node dist/server.js",
++    "test": "node --import tsx --test \"tests/**/*.test.ts\""
+   },
+   "dependencies": {
+     "axios": "^1.7.2",
+@@ -14,6 +15,7 @@
+     "cors": "^2.8.5",
+     "dotenv": "^16.4.5",
+     "express": "^4.19.2",
++    "express-rate-limit": "^7.4.0",
+     "helmet": "^7.1.0",
+     "jsonwebtoken": "^9.0.2",
+     "morgan": "^1.10.0",
+diff --git a/backend/src/config/buildEnv.ts b/backend/src/config/buildEnv.ts
+new file mode 100644
+index 0000000..c9ba5a3
+--- /dev/null
++++ b/backend/src/config/buildEnv.ts
+@@ -0,0 +1,76 @@
++/**
++ * Pure, testable environment parsing. No fallbacks for secrets: a missing or placeholder
++ * JWT_SECRET stops the server from booting instead of silently using a public default.
++ */
++export interface AppEnv {
++  port: number;
++  nodeEnv: string;
++  isProd: boolean;
++  db: { host: string; port: number; user: string; password: string; name: string };
++  jwt: { secret: string; expiresIn: string };
++  paystack: { secretKey: string; publicKey: string };
++  clientUrl: string;
++  whatsappNumber: string;
++  orderHoldMinutes: number;   // how long unpaid orders keep their stock reserved
++  trustProxy: number;         // number of reverse-proxy hops in front of the API
++}
++
++type Source = Record<string, string | undefined>;
++
++const PLACEHOLDER = /change[_-]?this|changeme|your[_-]?secret|dev-secret|example/i;
++
++export function buildEnv(e: Source): { env: AppEnv; warnings: string[] } {
++  const warnings: string[] = [];
++  const nodeEnv = e.NODE_ENV ?? 'development';
++  const isProd = nodeEnv === 'production';
++
++  const need = (key: string): string => {
++    const v = e[key];
++    if (v === undefined || v.trim() === '') throw new Error(`Missing required env var: ${key} (set it in backend/.env)`);
++    return v.trim();
++  };
++  const int = (key: string, fallback: number, min: number, max: number): number => {
++    const raw = e[key];
++    if (raw === undefined || raw.trim() === '') return fallback;
++    const n = Number(raw);
++    if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${key} must be a whole number between ${min} and ${max}`);
++    return n;
++  };
++
++  const jwtSecret = need('JWT_SECRET');
++  if (jwtSecret.length < 32) throw new Error('JWT_SECRET must be at least 32 characters (try: openssl rand -base64 48)');
++  if (PLACEHOLDER.test(jwtSecret)) throw new Error('JWT_SECRET is still a placeholder value — generate a real one');
++
++  const dbUser = e.DB_USER?.trim() || 'root';
++  const dbPassword = e.DB_PASSWORD ?? '';
++  if (isProd) {
++    need('DB_PASSWORD');
++    if (dbUser === 'root') warnings.push('DB_USER is "root": use a least-privilege MySQL user in production.');
++  }
++
++  const paystackSecret = (e.PAYSTACK_SECRET_KEY ?? '').trim();
++  if (isProd) {
++    if (!paystackSecret.startsWith('sk_')) throw new Error('PAYSTACK_SECRET_KEY must be set (sk_live_… / sk_test_…) in production');
++  } else if (!paystackSecret) {
++    warnings.push('PAYSTACK_SECRET_KEY is empty: checkout will return 503 until you set it.');
++  }
++
++  const clientUrl = isProd ? need('CLIENT_URL') : (e.CLIENT_URL?.trim() || 'http://localhost:5173');
++  let parsed: URL;
++  try { parsed = new URL(clientUrl); } catch { throw new Error('CLIENT_URL must be a valid URL, e.g. https://www.yourdomain.com'); }
++  if (isProd && parsed.protocol !== 'https:') warnings.push('CLIENT_URL is not https:// — Paystack callbacks and cookies expect HTTPS in production.');
++
++  const env: AppEnv = {
++    port: int('PORT', 4000, 1, 65535),
++    nodeEnv,
++    isProd,
++    db: { host: e.DB_HOST?.trim() || 'localhost', port: int('DB_PORT', 3306, 1, 65535), user: dbUser, password: dbPassword, name: e.DB_NAME?.trim() || 'ant_ecommerce' },
++    jwt: { secret: jwtSecret, expiresIn: e.JWT_EXPIRES_IN?.trim() || '7d' },
++    paystack: { secretKey: paystackSecret, publicKey: (e.PAYSTACK_PUBLIC_KEY ?? '').trim() },
++    clientUrl: parsed.origin,
++    whatsappNumber: e.WHATSAPP_NUMBER?.trim() ?? '',
++    orderHoldMinutes: int('ORDER_HOLD_MINUTES', 30, 10, 1440),
++    trustProxy: int('TRUST_PROXY', isProd ? 1 : 0, 0, 10),
++  };
++  return { env, warnings };
++}
+diff --git a/backend/src/config/db.ts b/backend/src/config/db.ts
+index 0a14c51..69c4ba7 100644
+--- a/backend/src/config/db.ts
++++ b/backend/src/config/db.ts
+@@ -1,6 +1,7 @@
+ import mysql from 'mysql2/promise';
+ import { env } from './env';
+ import { logger } from '../utils/logger';
++import { safeError } from '../utils/safeError';
+ 
+ export const pool = mysql.createPool({
+   host:               env.db.host,
+@@ -12,6 +13,7 @@ export const pool = mysql.createPool({
+   connectionLimit:    10,
+   queueLimit:         0,
+   timezone:           '+00:00',
++  decimalNumbers:     true,   // DECIMAL → number (the TypeScript types already assume this)
+ });
+ 
+ export async function testConnection(): Promise<void> {
+@@ -21,7 +23,7 @@ export async function testConnection(): Promise<void> {
+     conn.release();
+     logger.info('MySQL connection pool established');
+   } catch (err) {
+-    logger.error('MySQL connection failed:', err);
++    logger.error('MySQL connection failed:', safeError(err));
+     throw err;
+   }
+ }
+diff --git a/backend/src/config/env.ts b/backend/src/config/env.ts
+index 7931ead..de67d2c 100644
+--- a/backend/src/config/env.ts
++++ b/backend/src/config/env.ts
+@@ -1,36 +1,13 @@
++import path from 'path';
+ import dotenv from 'dotenv';
+-dotenv.config();
++import { buildEnv } from './buildEnv';
++import { logger } from '../utils/logger';
+ 
+-function requireEnv(key: string, fallback?: string): string {
+-  const val = process.env[key] ?? fallback;
+-  
+-  // Only throw if the variable is strictly undefined
+-  if (val === undefined) {
+-    throw new Error(`Missing required env var: ${key}`);
+-  }
+-  
+-  return val;
+-}
++// Always load backend/.env, regardless of the directory the process was started from.
++// (config/ -> src/ -> backend/  — same depth for ts sources and the compiled dist/ output)
++dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+ 
+-export const env = {
+-  port:             parseInt(process.env.PORT ?? '4000', 10),
+-  nodeEnv:          process.env.NODE_ENV ?? 'development',
+-  db: {
+-    host:     requireEnv('DB_HOST', 'localhost'),
+-    port:     parseInt(process.env.DB_PORT ?? '3306', 10),
+-    user:     requireEnv('DB_USER', 'root'),
+-    password: requireEnv('DB_PASSWORD', ''),
+-    name:     requireEnv('DB_NAME', 'ant_ecommerce'),
+-  },
+-  jwt: {
+-    secret:    requireEnv('JWT_SECRET', 'dev-secret-change-this'),
+-    expiresIn: process.env.JWT_EXPIRES_IN ?? '7d',
+-  },
+-  paystack: {
+-    secretKey: process.env.PAYSTACK_SECRET_KEY ?? '',
+-    publicKey: process.env.PAYSTACK_PUBLIC_KEY ?? '',
+-  },
+-  clientUrl:      process.env.CLIENT_URL ?? 'http://localhost:5173',
+-  whatsappNumber: process.env.WHATSAPP_NUMBER ?? '',
+-} as const;
++const built = buildEnv(process.env);
++built.warnings.forEach((w) => logger.warn(w));
+ 
++export const env = built.env;
+diff --git a/backend/src/constants/categories.ts b/backend/src/constants/categories.ts
+new file mode 100644
+index 0000000..bbfd129
+--- /dev/null
++++ b/backend/src/constants/categories.ts
+@@ -0,0 +1,12 @@
++/**
++ * Single source of truth for product categories and sizes on the API side.
++ * Keep in sync with:
++ *   - frontend/src/constants/categories.ts
++ *   - the products.category ENUM in database/schema.sql
++ * (tests/categories.sync.test.ts fails if they drift apart)
++ */
++export const CATEGORIES = ['boss', 'baddie', 'ankara', 'refined', 'raw', 'accessories', 'custom', 'bags'] as const;
++export type Category = (typeof CATEGORIES)[number];
++
++export const SIZES = ['S', 'M', 'L', 'XL', 'XXL', 'Custom'] as const;
++export type Size = (typeof SIZES)[number];
+diff --git a/backend/src/controllers/orderController.ts b/backend/src/controllers/orderController.ts
+index 558ba1f..01eec4d 100644
+--- a/backend/src/controllers/orderController.ts
++++ b/backend/src/controllers/orderController.ts
+@@ -1,72 +1,59 @@
+ import { Request, Response, NextFunction } from 'express';
+ import { OrderModel }    from '../models/Order';
+-import { ProductModel }  from '../models/Product';
+ import { UserModel }     from '../models/User';
+ import { AppError }      from '../middleware/errorHandler';
+-import { initializePayment, verifyPayment, validateWebhookSignature, generateReference } from '../utils/paystack';
++import { initializePayment, validateWebhookSignature, generateReference } from '../utils/paystack';
++import { settleOrder }   from '../services/payments';
++import { parseCartItems, parseShipping } from '../utils/validate';
++import { safeError }     from '../utils/safeError';
+ import { env }           from '../config/env';
+ import { logger }        from '../utils/logger';
+ 
++const MAX_OPEN_ORDERS = 5;   // unpaid orders hold stock; cap how many one account can hold at once
++
+ export const orderController = {
+-  /** POST /api/orders/initiate  — Creates order row and returns Paystack auth URL */
++  /** POST /api/orders/initiate — validates the cart, reserves stock, returns the Paystack checkout URL */
+   async initiate(req: Request, res: Response, next: NextFunction) {
+     try {
+-      const { shipping_address, items } = req.body as {
+-        shipping_address: string;
+-        items: { variant_id: number; quantity: number }[];
+-      };
+-      if (!shipping_address || !items?.length)
+-        throw new AppError('shipping_address and items are required', 400);
+-
+-      // Validate stock and compute total server-side
+-      let total = 0;
+-      const enrichedItems: { variant_id: number; quantity: number; price_at_purchase: number }[] = [];
+-
+-      for (const item of items) {
+-        const variant = await ProductModel.findVariantById(item.variant_id);
+-        if (!variant) throw new AppError(`Variant ${item.variant_id} not found`, 404);
+-        if (variant.stock_quantity < item.quantity && !await isPreorder(variant.product_id))
+-          throw new AppError(`Insufficient stock for variant ${variant.sku}`, 400);
++      const lines    = parseCartItems(req.body?.items);
++      const shipping = parseShipping(req.body);
+ 
+-        const product = await ProductModel.findById(variant.product_id);
+-        if (!product) throw new AppError(`Product not found`, 404);
++      const user = await UserModel.findById(req.user!.id);
++      if (!user) throw new AppError('Account not found. Please sign in again.', 401);
+ 
+-        const linePrice = Number(product.base_price);
+-        total += linePrice * item.quantity;
+-        enrichedItems.push({ variant_id: item.variant_id, quantity: item.quantity, price_at_purchase: linePrice });
+-      }
++      if ((await OrderModel.countOpenForUser(user.id)) >= MAX_OPEN_ORDERS)
++        throw new AppError('You have several unpaid orders in progress. Complete payment, or wait a few minutes, then try again.', 429);
+ 
+       const reference = generateReference();
+-      const orderId   = await OrderModel.create({
+-        user_id:          req.user!.id,
+-        total_amount:     total,
+-        payment_reference: reference,
+-        shipping_address,
+-        items: enrichedItems,
+-      });
++      // Prices + totals come from the database inside the transaction; nothing numeric is taken from the client.
++      const { orderId, total } = await OrderModel.create(user.id, shipping, reference, lines, env.orderHoldMinutes);
+ 
+-      const user = await UserModel.findById(req.user!.id);
+-      const paystackRes = await initializePayment({
+-        email:        user!.email,
+-        amount:       Math.round(total * 100), // kobo
+-        reference,
+-        callback_url: `${env.clientUrl}/order-confirmation?ref=${reference}`,
+-        metadata:     { order_id: orderId, user_id: req.user!.id },
+-      });
++      let checkoutUrl: string;
++      try {
++        const ps = await initializePayment({
++          email:        user.email,
++          amount:       Math.round(total * 100),   // kobo
++          currency:     'NGN',
++          reference,
++          callback_url: `${env.clientUrl}/order-confirmation?ref=${reference}`,
++          metadata:     { order_id: orderId, user_id: user.id },
++        });
++        checkoutUrl = ps.authorization_url;
++      } catch (err) {
++        logger.error('Paystack initialize failed', safeError(err));
++        await OrderModel.cancelUnpaid(orderId).catch((e) => logger.error('Could not release stock after failed init', safeError(e)));
++        if (err instanceof AppError) throw err;
++        throw new AppError('Could not start payment. Please try again.', 502);
++      }
+ 
+       res.status(201).json({
+         success: true,
+-        data: {
+-          order_id:          orderId,
+-          reference,
+-          total_amount:      total,
+-          authorization_url: paystackRes.authorization_url,
+-        },
++        data: { order_id: orderId, reference, total_amount: total, authorization_url: checkoutUrl },
+       });
+     } catch (err) { next(err); }
+   },
+ 
+-  /** GET /api/orders  — Authenticated user's own orders */
++  /** GET /api/orders — the signed-in user's own orders */
+   async myOrders(req: Request, res: Response, next: NextFunction) {
+     try {
+       const orders = await OrderModel.findByUser(req.user!.id);
+@@ -87,45 +74,52 @@ export const orderController = {
+     } catch (err) { next(err); }
+   },
+ 
+-  /** POST /api/orders/webhook  — Paystack payment webhook (raw body required) */
++  /**
++   * POST /api/orders/webhook — Paystack calls this (server → server).
++   * req.body is a raw Buffer here (see server.ts), which is what the signature is computed over.
++   */
+   async webhook(req: Request, res: Response) {
+-    const sig = req.headers['x-paystack-signature'] as string | undefined;
+-    if (!validateWebhookSignature(JSON.stringify(req.body), sig)) {
++    const raw = req.body as unknown;
++    const signature = req.headers['x-paystack-signature'] as string | undefined;
++    if (!Buffer.isBuffer(raw) || !validateWebhookSignature(raw, signature)) {
+       res.sendStatus(401);
+       return;
+     }
+-    const { event, data } = req.body;
+-    logger.info('Paystack webhook:', event, data?.reference);
++
++    let event: { event?: string; data?: { reference?: unknown } };
++    try { event = JSON.parse(raw.toString('utf8')); } catch { res.sendStatus(400); return; }
++
++    const reference = event?.data?.reference;
++    if (typeof reference !== 'string') { res.sendStatus(200); return; }   // an event we don't act on
+ 
+     try {
+-      if (event === 'charge.success') {
+-        const verified = await verifyPayment(data.reference);
+-        if (verified) {
+-          await OrderModel.markPaid(data.reference);
+-          logger.info('Order marked paid:', data.reference);
+-        }
+-      } else if (event === 'charge.failed') {
+-        await OrderModel.markFailed(data.reference);
+-      }
++      logger.info('Paystack webhook:', event.event, reference);
++      if (event.event === 'charge.success') await settleOrder(reference);
++      else if (event.event === 'charge.failed') await OrderModel.cancelUnpaidByReference(reference);
++      res.sendStatus(200);
+     } catch (err) {
+-      logger.error('Webhook processing error:', err);
++      logger.error('Webhook processing failed', safeError(err));
++      // 4xx-style problems (e.g. amount mismatch) are permanent: retrying won't help, we've logged them.
++      // Anything else is transient: answer 5xx so Paystack retries instead of the payment being lost.
++      res.sendStatus(err instanceof AppError && err.statusCode < 500 ? 200 : 500);
+     }
+-    res.sendStatus(200);
+   },
+ 
+-  /** GET /api/orders/verify/:reference  — Frontend polls after Paystack redirect */
++  /**
++   * GET /api/orders/verify/:reference — the confirmation page polls this.
++   * If the order is still unpaid it reconciles with Paystack right now, so the page doesn't depend on webhook timing.
++   */
+   async verify(req: Request, res: Response, next: NextFunction) {
+     try {
+-      const order = await OrderModel.findByReference(req.params.reference);
+-      if (!order) throw new AppError('Order not found', 404);
+-      if (order.user_id !== req.user!.id) throw new AppError('Forbidden', 403);
++      let order = await OrderModel.findByReference(req.params.reference);
++      if (!order || order.user_id !== req.user!.id) throw new AppError('Order not found', 404);
++
++      if (order.payment_status === 'unpaid') {
++        try { order = (await settleOrder(req.params.reference)) as typeof order; }
++        catch (err) { logger.warn('verify: could not reconcile yet', safeError(err)); }
++      }
+       const items = await OrderModel.getItems(order.id);
+       res.json({ success: true, data: { ...order, items } });
+     } catch (err) { next(err); }
+   },
+ };
+-
+-async function isPreorder(productId: number): Promise<boolean> {
+-  const p = await ProductModel.findById(productId);
+-  return p?.is_preorder ?? false;
+-}
+diff --git a/backend/src/controllers/productController.ts b/backend/src/controllers/productController.ts
+index 04d7071..92d2ffc 100644
+--- a/backend/src/controllers/productController.ts
++++ b/backend/src/controllers/productController.ts
+@@ -1,16 +1,17 @@
+ import { Request, Response, NextFunction } from 'express';
+ import { ProductModel } from '../models/Product';
+ import { AppError }     from '../middleware/errorHandler';
++import { parseCategoryQuery, parseId, parseProductInput, parseVariantInput } from '../utils/validate';
+ 
+ export const productController = {
+   /** GET /api/products?category=ankara */
+   async list(req: Request, res: Response, next: NextFunction) {
+     try {
+-      const category = req.query.category as string | undefined;
+-      const products  = await ProductModel.listAll(category);
+-      // Attach variants to each product
++      const category = parseCategoryQuery(req.query.category);
++      const products = await ProductModel.listAll(category);
++      // Attach variants to each product (one query per product — see review note S15; batch this before the catalogue grows)
+       const enriched = await Promise.all(
+-        products.map(async (p) => ({ ...p, variants: await ProductModel.getVariants(p.id) }))
++        products.map(async (p) => ({ ...p, variants: await ProductModel.getVariants(p.id) })),
+       );
+       res.json({ success: true, data: enriched });
+     } catch (err) { next(err); }
+@@ -29,40 +30,39 @@ export const productController = {
+   /** POST /api/products  [admin] */
+   async create(req: Request, res: Response, next: NextFunction) {
+     try {
+-      const { name, slug, description, base_price, is_preorder, category, image_url } = req.body;
+-      if (!name || !slug || !base_price || !category)
+-        throw new AppError('name, slug, base_price and category are required', 400);
+-      const id = await ProductModel.create({ name, slug, description, base_price, is_preorder: !!is_preorder, category, image_url });
+-      const product = await ProductModel.findById(id);
+-      res.status(201).json({ success: true, data: product });
++      const input = parseProductInput(req.body, false);
++      const id = await ProductModel.create(input);
++      res.status(201).json({ success: true, data: await ProductModel.findById(id) });
+     } catch (err) { next(err); }
+   },
+ 
+   /** POST /api/products/:id/variants  [admin] */
+   async addVariant(req: Request, res: Response, next: NextFunction) {
+     try {
+-      const { sku, size, color, stock_quantity } = req.body;
+-      if (!sku || !size || !color) throw new AppError('sku, size and color required', 400);
+-      const product_id = parseInt(req.params.id, 10);
+-      const id = await ProductModel.createVariant({ product_id, sku, size, color, stock_quantity: stock_quantity ?? 0 });
+-      res.status(201).json({ success: true, data: { id, product_id, sku, size, color, stock_quantity } });
++      const productId = parseId(req.params.id, 'product id');
++      if (!(await ProductModel.findById(productId))) throw new AppError('Product not found', 404);
++      const input = parseVariantInput(req.body);
++      const id = await ProductModel.createVariant(productId, input);
++      res.status(201).json({ success: true, data: { id, product_id: productId, ...input } });
+     } catch (err) { next(err); }
+   },
+ 
+   /** PATCH /api/products/:id  [admin] */
+   async update(req: Request, res: Response, next: NextFunction) {
+     try {
+-      const id = parseInt(req.params.id, 10);
+-      await ProductModel.update(id, req.body);
+-      const product = await ProductModel.findById(id);
+-      res.json({ success: true, data: product });
++      const id = parseId(req.params.id, 'product id');
++      if (!(await ProductModel.findById(id))) throw new AppError('Product not found', 404);
++      await ProductModel.update(id, parseProductInput(req.body, true));
++      res.json({ success: true, data: await ProductModel.findById(id) });
+     } catch (err) { next(err); }
+   },
+ 
+-  /** DELETE /api/products/:id  [admin] */
++  /** DELETE /api/products/:id  [admin] — fails with 409 if the product has order history (use soft-delete later) */
+   async remove(req: Request, res: Response, next: NextFunction) {
+     try {
+-      await ProductModel.delete(parseInt(req.params.id, 10));
++      const id = parseId(req.params.id, 'product id');
++      if (!(await ProductModel.findById(id))) throw new AppError('Product not found', 404);
++      await ProductModel.delete(id);
+       res.json({ success: true, message: 'Product deleted' });
+     } catch (err) { next(err); }
+   },
+diff --git a/backend/src/jobs/releaseExpiredOrders.ts b/backend/src/jobs/releaseExpiredOrders.ts
+new file mode 100644
+index 0000000..ccba784
+--- /dev/null
++++ b/backend/src/jobs/releaseExpiredOrders.ts
+@@ -0,0 +1,26 @@
++import { OrderModel } from '../models/Order';
++import { logger } from '../utils/logger';
++import { safeError } from '../utils/safeError';
++
++/** Cancels unpaid orders whose hold has expired and puts their stock back. Safe to run on several instances. */
++export async function releaseExpiredOrders(batch = 50): Promise<number> {
++  const ids = await OrderModel.findExpiredUnpaidIds(batch);
++  let released = 0;
++  for (const id of ids) {
++    try {
++      if (await OrderModel.cancelUnpaid(id)) released++;
++    } catch (err) {
++      logger.error(`Could not release order ${id}`, safeError(err));
++    }
++  }
++  if (released) logger.info(`Released ${released} expired unpaid order(s) back to stock`);
++  return released;
++}
++
++export function startReleaseJob(intervalMs = 5 * 60_000): NodeJS.Timeout {
++  const run = () => releaseExpiredOrders().catch((err) => logger.error('Release job failed', safeError(err)));
++  void run();
++  const timer = setInterval(run, intervalMs);
++  timer.unref();                      // never keep the process alive just for this
++  return timer;
++}
+diff --git a/backend/src/middleware/errorHandler.ts b/backend/src/middleware/errorHandler.ts
+index 9283a4b..8c2fa0d 100644
+--- a/backend/src/middleware/errorHandler.ts
++++ b/backend/src/middleware/errorHandler.ts
+@@ -1,16 +1,30 @@
+ import { Request, Response, NextFunction } from 'express';
+ import { logger } from '../utils/logger';
++import { safeError } from '../utils/safeError';
++import { AppError } from '../utils/AppError';
+ 
+-export class AppError extends Error {
+-  constructor(public message: string, public statusCode = 500) { super(message); }
+-}
++export { AppError };   // kept here so existing `import { AppError } from '../middleware/errorHandler'` still works
+ 
+ export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction): void {
+   if (err instanceof AppError) {
+     res.status(err.statusCode).json({ success: false, message: err.message });
+     return;
+   }
+-  logger.error('Unhandled error:', err);
++
++  const e = err as { type?: string; code?: string } | null;
++  // Body-parser problems are the client's fault, not a 500
++  if (e?.type === 'entity.parse.failed') { res.status(400).json({ success: false, message: 'Malformed JSON body' }); return; }
++  if (e?.type === 'entity.too.large')    { res.status(413).json({ success: false, message: 'Request body too large' }); return; }
++  // MySQL constraint errors → meaningful status codes instead of a generic 500
++  if (e?.code === 'ER_DUP_ENTRY')            { res.status(409).json({ success: false, message: 'That value already exists' }); return; }
++  if (e?.code === 'ER_ROW_IS_REFERENCED_2')  { res.status(409).json({ success: false, message: 'This record is in use (for example, it has orders) and cannot be deleted' }); return; }
++  if (e?.code === 'ER_NO_REFERENCED_ROW_2')  { res.status(400).json({ success: false, message: 'A related record does not exist' }); return; }
++  if (e?.code === 'ER_CHECK_CONSTRAINT_VIOLATED' || e?.code === 'ER_TRUNCATED_WRONG_VALUE_FOR_FIELD' || e?.code === 'WARN_DATA_TRUNCATED') {
++    res.status(400).json({ success: false, message: 'One of the values is not allowed' });
++    return;
++  }
++
++  logger.error('Unhandled error:', safeError(err));      // never log the raw error: axios errors contain our API key
+   res.status(500).json({ success: false, message: 'Internal server error' });
+ }
+ 
+diff --git a/backend/src/models/Order.ts b/backend/src/models/Order.ts
+index a17677f..93f1a87 100644
+--- a/backend/src/models/Order.ts
++++ b/backend/src/models/Order.ts
+@@ -1,10 +1,13 @@
+-import { query, queryOne, execute } from '../config/db';
++import { pool, query, queryOne, execute } from '../config/db';
++import { createOrderWithReservation, cancelUnpaidOrder } from './orderTx';
++import type { CartLine } from '../utils/validate';
+ 
+ export interface Order {
+   id: number; user_id: number; total_amount: number;
+   order_status: 'pending'|'processing'|'shipped'|'delivered'|'cancelled';
+   payment_status: 'unpaid'|'paid'|'failed';
+   payment_reference?: string; shipping_address: string; created_at: string;
++  expires_at?: string | null;
+   items?: OrderItem[];
+ }
+ export interface OrderItem {
+@@ -12,40 +15,38 @@ export interface OrderItem {
+   quantity: number; price_at_purchase: number;
+   variant_sku?: string; product_name?: string; size?: string; color?: string;
+ }
+-export interface CreateOrderPayload {
+-  user_id: number; total_amount: number;
+-  payment_reference: string; shipping_address: string;
+-  items: { variant_id: number; quantity: number; price_at_purchase: number }[];
+-}
+ 
+ export const OrderModel = {
+-  create: async (payload: CreateOrderPayload): Promise<number> => {
+-    const conn = await (await import('../config/db')).pool.getConnection();
+-    try {
+-      await conn.beginTransaction();
+-      const [orderResult] = await conn.execute<import('mysql2').ResultSetHeader>(
+-        'INSERT INTO orders (user_id,total_amount,payment_reference,shipping_address) VALUES (?,?,?,?)',
+-        [payload.user_id, payload.total_amount, payload.payment_reference, payload.shipping_address]
+-      );
+-      const orderId = orderResult.insertId;
+-      for (const item of payload.items) {
+-        await conn.execute(
+-          'INSERT INTO order_items (order_id,variant_id,quantity,price_at_purchase) VALUES (?,?,?,?)',
+-          [orderId, item.variant_id, item.quantity, item.price_at_purchase]
+-        );
+-        await conn.execute(
+-          'UPDATE product_variants SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
+-          [item.quantity, item.variant_id, item.quantity]
+-        );
+-      }
+-      await conn.commit();
+-      return orderId;
+-    } catch (err) {
+-      await conn.rollback();
+-      throw err;
+-    } finally {
+-      conn.release();
+-    }
++  /** Validates stock, prices the cart from the DB and reserves stock — all in one transaction. */
++  create: async (userId: number, shipping: string, reference: string, lines: CartLine[], holdMinutes: number) =>
++    createOrderWithReservation(await pool.getConnection(), { userId, shipping, reference, lines, holdMinutes }),
++
++  /** Cancels an unpaid+pending order and restores its stock. Returns false if it was no longer cancellable. */
++  cancelUnpaid: async (orderId: number) => cancelUnpaidOrder(await pool.getConnection(), orderId),
++
++  cancelUnpaidByReference: async (reference: string) => {
++    const order = await OrderModel.findByReference(reference);
++    return order ? OrderModel.cancelUnpaid(order.id) : false;
++  },
++
++  /** Orders that are holding stock but haven't been paid yet (used to cap abuse per account). */
++  countOpenForUser: async (userId: number): Promise<number> => {
++    const row = await queryOne<{ n: number | string }>(
++      "SELECT COUNT(*) AS n FROM orders WHERE user_id = ? AND payment_status = 'unpaid' AND order_status = 'pending'",
++      [userId],
++    );
++    return Number(row?.n ?? 0);
++  },
++
++  findExpiredUnpaidIds: async (limit = 50): Promise<number[]> => {
++    const n = Math.max(1, Math.min(500, Math.trunc(limit)));      // integer, inlined (LIMIT ? is unreliable with prepared statements)
++    const rows = await query<{ id: number }>(
++      `SELECT id FROM orders
++        WHERE payment_status = 'unpaid' AND order_status = 'pending'
++          AND expires_at IS NOT NULL AND expires_at < UTC_TIMESTAMP()
++        ORDER BY id LIMIT ${n}`,
++    );
++    return rows.map((r) => r.id);
+   },
+ 
+   findByReference: (ref: string) =>
+@@ -64,18 +65,25 @@ export const OrderModel = {
+        JOIN product_variants pv ON oi.variant_id = pv.id
+        JOIN products p ON pv.product_id = p.id
+        WHERE oi.order_id = ?`,
+-      [orderId]
++      [orderId],
+     ),
+ 
++  /** Guarded: only moves unpaid+pending → paid+processing, so a late/duplicate webhook can't regress a shipped order. */
+   markPaid: (reference: string) =>
+     execute(
+-      "UPDATE orders SET payment_status='paid', order_status='processing' WHERE payment_reference=?",
+-      [reference]
++      `UPDATE orders SET payment_status = 'paid', order_status = 'processing'
++        WHERE payment_reference = ? AND payment_status = 'unpaid' AND order_status = 'pending'`,
++      [reference],
+     ),
+ 
+-  markFailed: (reference: string) =>
+-    execute("UPDATE orders SET payment_status='failed' WHERE payment_reference=?", [reference]),
++  /** A successful charge arrived for an order we had already released: flag it (paid + cancelled) for manual action. */
++  markLatePayment: (reference: string) =>
++    execute(
++      `UPDATE orders SET payment_status = 'paid'
++        WHERE payment_reference = ? AND payment_status = 'failed' AND order_status = 'cancelled'`,
++      [reference],
++    ),
+ 
+   updateStatus: (id: number, status: Order['order_status']) =>
+-    execute('UPDATE orders SET order_status=? WHERE id=?', [status, id]),
++    execute('UPDATE orders SET order_status = ? WHERE id = ?', [status, id]),
+ };
+diff --git a/backend/src/models/Product.ts b/backend/src/models/Product.ts
+index da2c7ef..8102b85 100644
+--- a/backend/src/models/Product.ts
++++ b/backend/src/models/Product.ts
+@@ -1,17 +1,23 @@
+ import { query, queryOne, execute } from '../config/db';
++import { AppError } from '../utils/AppError';
++import type { Category, Size } from '../constants/categories';
++import type { ProductInput, VariantInput } from '../utils/validate';
+ 
+ export interface Product {
+   id: number; name: string; slug: string; description: string;
+   base_price: number; is_preorder: boolean;
+-  category: 'refined' | 'raw' | 'ankara' | 'custom' | 'accessories'|'boss'|'baddie'|'bags';
++  category: Category;
+   image_url?: string; created_at: string;
+   variants?: ProductVariant[];
+ }
+ export interface ProductVariant {
+   id: number; product_id: number; sku: string;
+-  size: 'S'|'M'|'L'|'XL'|'XXL'|'Custom'; color: string; stock_quantity: number;
++  size: Size; color: string; stock_quantity: number;
+ }
+ 
++/** The ONLY columns a client may write. Column names must never come from request keys. */
++const UPDATABLE = ['name', 'slug', 'description', 'base_price', 'is_preorder', 'category', 'image_url'] as const;
++
+ export const ProductModel = {
+   listAll: (category?: string) => {
+     if (category) return query<Product>('SELECT * FROM products WHERE category = ? ORDER BY created_at DESC', [category]);
+@@ -30,33 +36,28 @@ export const ProductModel = {
+   findVariantById: (id: number) =>
+     queryOne<ProductVariant>('SELECT * FROM product_variants WHERE id = ?', [id]),
+ 
+-  decrementStock: async (variantId: number, qty: number): Promise<void> => {
+-    await execute(
+-      'UPDATE product_variants SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
+-      [qty, variantId, qty]
+-    );
+-  },
+-
+-  create: async (data: Omit<Product, 'id'|'created_at'|'variants'>) => {
++  create: async (data: ProductInput) => {
+     const r = await execute(
+       'INSERT INTO products (name,slug,description,base_price,is_preorder,category,image_url) VALUES (?,?,?,?,?,?,?)',
+-      [data.name,data.slug,data.description,data.base_price,data.is_preorder,data.category,data.image_url??null]
++      [data.name, data.slug, data.description, data.base_price, data.is_preorder, data.category, data.image_url],
+     );
+     return r.insertId;
+   },
+ 
+-  createVariant: async (data: Omit<ProductVariant,'id'>) => {
++  createVariant: async (productId: number, data: VariantInput) => {
+     const r = await execute(
+       'INSERT INTO product_variants (product_id,sku,size,color,stock_quantity) VALUES (?,?,?,?,?)',
+-      [data.product_id,data.sku,data.size,data.color,data.stock_quantity]
++      [productId, data.sku, data.size, data.color, data.stock_quantity],
+     );
+     return r.insertId;
+   },
+ 
+-  update: (id: number, fields: Partial<Omit<Product,'id'|'created_at'|'variants'>>) => {
+-    const keys = Object.keys(fields) as (keyof typeof fields)[];
+-    const sql  = `UPDATE products SET ${keys.map(k => `${k} = ?`).join(', ')} WHERE id = ?`;
+-    return execute(sql, [...keys.map(k => fields[k]), id]);
++  /** Allow-listed, parameterised update. `fields` must already have passed parseProductInput(). */
++  update: (id: number, fields: Partial<ProductInput>) => {
++    const keys = UPDATABLE.filter((k) => fields[k] !== undefined);
++    if (!keys.length) throw new AppError('No valid fields to update', 400);
++    const sql = `UPDATE products SET ${keys.map((k) => `\`${k}\` = ?`).join(', ')} WHERE id = ?`;
++    return execute(sql, [...keys.map((k) => fields[k] ?? null), id]);
+   },
+ 
+   delete: (id: number) => execute('DELETE FROM products WHERE id = ?', [id]),
+diff --git a/backend/src/models/orderTx.ts b/backend/src/models/orderTx.ts
+new file mode 100644
+index 0000000..519e73e
+--- /dev/null
++++ b/backend/src/models/orderTx.ts
+@@ -0,0 +1,133 @@
++import { AppError } from '../utils/AppError';
++import type { CartLine } from '../utils/validate';
++
++/** The slice of a mysql2 PoolConnection we use — lets tests pass a fake. */
++export interface TxConn {
++  beginTransaction(): Promise<void>;
++  commit(): Promise<void>;
++  rollback(): Promise<void>;
++  release(): void;
++  execute(sql: string, params?: unknown[]): Promise<[any, unknown]>;
++}
++
++export interface NewOrder {
++  userId: number;
++  shipping: string;
++  reference: string;
++  lines: CartLine[];        // already validated + sorted by parseCartItems()
++  holdMinutes: number;
++}
++
++const quietRollback = (conn: TxConn) => conn.rollback().catch(() => undefined);
++
++/**
++ * Creates an order and reserves stock atomically.
++ *
++ * Everything the old code did outside a transaction (stock check, price lookup) now happens
++ * inside it, under row locks (SELECT … FOR UPDATE), so two buyers can't both take the last piece.
++ * The conditional UPDATE's affectedRows is checked — if it's not exactly 1 the whole order rolls back.
++ * Prices are read from the DB here; the client never supplies a price or total.
++ * Pre-order products don't consume stock.
++ */
++export async function createOrderWithReservation(
++  conn: TxConn,
++  a: NewOrder,
++): Promise<{ orderId: number; total: number }> {
++  try {
++    await conn.beginTransaction();
++
++    let totalKobo = 0;
++    const priced: { variant_id: number; quantity: number; price: number }[] = [];
++
++    for (const { variant_id, quantity } of a.lines) {
++      const [rows] = await conn.execute(
++        `SELECT pv.stock_quantity, p.base_price, p.is_preorder
++           FROM product_variants pv
++           JOIN products p ON p.id = pv.product_id
++          WHERE pv.id = ?
++            FOR UPDATE`,
++        [variant_id],
++      );
++      const v = rows?.[0];
++      if (!v) throw new AppError(`Item ${variant_id} no longer exists`, 404);
++
++      if (!v.is_preorder) {
++        const [r] = await conn.execute(
++          'UPDATE product_variants SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
++          [quantity, variant_id, quantity],
++        );
++        if (r?.affectedRows !== 1) throw new AppError('Sorry, one of the items just sold out or has too little stock', 409);
++      }
++
++      const priceKobo = Math.round(Number(v.base_price) * 100);
++      totalKobo += priceKobo * quantity;
++      priced.push({ variant_id, quantity, price: priceKobo / 100 });
++    }
++
++    const total = totalKobo / 100;
++    const [order] = await conn.execute(
++      `INSERT INTO orders (user_id, total_amount, payment_reference, shipping_address, expires_at)
++       VALUES (?, ?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL ? MINUTE))`,
++      [a.userId, total, a.reference, a.shipping, a.holdMinutes],
++    );
++    const orderId = Number(order.insertId);
++
++    for (const p of priced) {
++      await conn.execute(
++        'INSERT INTO order_items (order_id, variant_id, quantity, price_at_purchase) VALUES (?, ?, ?, ?)',
++        [orderId, p.variant_id, p.quantity, p.price],
++      );
++    }
++
++    await conn.commit();
++    return { orderId, total };
++  } catch (err) {
++    await quietRollback(conn);
++    throw err;
++  } finally {
++    conn.release();
++  }
++}
++
++/**
++ * Cancels an order that is still unpaid + pending and puts its stock back.
++ * Safe to call repeatedly and from several processes at once: the order row is locked and the
++ * status conditions are re-checked inside the transaction. Returns true only if it cancelled.
++ */
++export async function cancelUnpaidOrder(conn: TxConn, orderId: number): Promise<boolean> {
++  try {
++    await conn.beginTransaction();
++
++    const [rows] = await conn.execute(
++      `SELECT id FROM orders
++        WHERE id = ? AND payment_status = 'unpaid' AND order_status = 'pending'
++          FOR UPDATE`,
++      [orderId],
++    );
++    if (!rows?.length) {
++      await conn.rollback();
++      return false;
++    }
++
++    await conn.execute(
++      `UPDATE product_variants pv
++         JOIN order_items oi ON oi.variant_id = pv.id
++         JOIN products p ON p.id = pv.product_id
++          SET pv.stock_quantity = pv.stock_quantity + oi.quantity
++        WHERE oi.order_id = ? AND p.is_preorder = 0`,
++      [orderId],
++    );
++    await conn.execute(
++      "UPDATE orders SET order_status = 'cancelled', payment_status = 'failed' WHERE id = ?",
++      [orderId],
++    );
++
++    await conn.commit();
++    return true;
++  } catch (err) {
++    await quietRollback(conn);
++    throw err;
++  } finally {
++    conn.release();
++  }
++}
+diff --git a/backend/src/server.ts b/backend/src/server.ts
+index a4e362e..2f4fdff 100644
+--- a/backend/src/server.ts
++++ b/backend/src/server.ts
+@@ -2,27 +2,53 @@ import express from 'express';
+ import cors    from 'cors';
+ import helmet  from 'helmet';
+ import morgan  from 'morgan';
++import rateLimit, { Options } from 'express-rate-limit';
+ import { env }              from './config/env';
+-import { testConnection }   from './config/db';
++import { pool, testConnection } from './config/db';
+ import { errorHandler, notFound } from './middleware/errorHandler';
+ import { logger }           from './utils/logger';
++import { safeError }        from './utils/safeError';
++import { startReleaseJob }  from './jobs/releaseExpiredOrders';
+ import authRoutes    from './routes/authRoutes';
+ import productRoutes from './routes/productRoutes';
+ import orderRoutes   from './routes/orderRoutes';
+ 
+ const app = express();
+ 
++// Behind a reverse proxy (Render, Railway, nginx…) req.ip would otherwise be the proxy's address,
++// which would put every visitor in one rate-limit bucket. Defaults: 1 hop in production, 0 locally.
++app.set('trust proxy', env.trustProxy);
++
+ // ── Security & parsing ────────────────────────────────────────────
+ app.use(helmet());
+ app.use(cors({ origin: env.clientUrl, credentials: true }));
+-// Webhook needs raw body for signature validation — mount before json()
+-app.use('/api/orders/webhook', express.raw({ type: 'application/json' }));
+-app.use(express.json());
+-app.use(express.urlencoded({ extended: true }));
+-if (env.nodeEnv !== 'test') app.use(morgan('dev'));
++// The webhook needs the RAW bytes for signature validation: mount before json(), and before rate limiting.
++app.use('/api/orders/webhook', express.raw({ type: 'application/json', limit: '256kb' }));
++app.use(express.json({ limit: '100kb' }));
++app.use(express.urlencoded({ extended: true, limit: '100kb' }));
++if (env.nodeEnv !== 'test') app.use(morgan(env.isProd ? 'combined' : 'dev'));
++
++// ── Rate limiting ─────────────────────────────────────────────────
++const limiter = (opts: Partial<Options>) => rateLimit({
++  standardHeaders: true,
++  legacyHeaders: false,
++  message: { success: false, message: 'Too many requests. Please slow down and try again shortly.' },
++  ...opts,
++});
++// Paystack must never be throttled; everything else gets a generous per-IP ceiling.
++app.use('/api', limiter({ windowMs: 60_000, limit: 300, skip: (req) => req.originalUrl.startsWith('/api/orders/webhook') }));
++// Brute-force protection: only FAILED logins count towards the limit.
++app.use('/api/auth/login',      limiter({ windowMs: 15 * 60_000, limit: 10, skipSuccessfulRequests: true }));
++app.use('/api/auth/register',   limiter({ windowMs: 60 * 60_000, limit: 10 }));
++// Each initiate reserves stock, so keep it tight.
++app.use('/api/orders/initiate', limiter({ windowMs: 60_000, limit: 10 }));
+ 
+ // ── Routes ────────────────────────────────────────────────────────
+-app.get('/api/health', (_req, res) => res.json({ status: 'AnT API running', ts: Date.now() }));
++app.get('/api/health', (_req, res) => res.json({ status: 'AnT API running', ts: Date.now() }));   // liveness
++app.get('/api/ready', async (_req, res) => {                                                     // readiness: can we reach MySQL?
++  try { await pool.query('SELECT 1'); res.json({ status: 'ready' }); }
++  catch (err) { logger.error('Readiness check failed', safeError(err)); res.status(503).json({ status: 'unavailable' }); }
++});
+ app.use('/api/auth',     authRoutes);
+ app.use('/api/products', productRoutes);
+ app.use('/api/orders',   orderRoutes);
+@@ -34,10 +60,11 @@ app.use(errorHandler);
+ // ── Boot ──────────────────────────────────────────────────────────
+ async function boot() {
+   await testConnection();
++  startReleaseJob();            // releases stock held by abandoned checkouts
+   app.listen(env.port, () => {
+     logger.info(`AnT API → http://localhost:${env.port}  [${env.nodeEnv}]`);
+   });
+ }
+-boot().catch((err) => { logger.error('Boot failed:', err); process.exit(1); });
++boot().catch((err) => { logger.error('Boot failed:', safeError(err)); process.exit(1); });
+ 
+ export default app;
+diff --git a/backend/src/services/payments.ts b/backend/src/services/payments.ts
+new file mode 100644
+index 0000000..87689c4
+--- /dev/null
++++ b/backend/src/services/payments.ts
+@@ -0,0 +1,17 @@
++import { OrderModel } from '../models/Order';
++import { fetchTransaction } from '../utils/paystack';
++import { logger } from '../utils/logger';
++import { settleOrderWith } from './settle';
++
++/** Production wiring of settleOrderWith(). */
++export const settleOrder = (reference: string) =>
++  settleOrderWith(
++    {
++      findByReference: OrderModel.findByReference,
++      fetchTransaction,
++      markPaid: OrderModel.markPaid,
++      markLatePayment: OrderModel.markLatePayment,
++      log: logger,
++    },
++    reference,
++  );
+diff --git a/backend/src/services/settle.ts b/backend/src/services/settle.ts
+new file mode 100644
+index 0000000..7f61012
+--- /dev/null
++++ b/backend/src/services/settle.ts
+@@ -0,0 +1,52 @@
++import { AppError } from '../utils/AppError';
++
++/** Dependency-injected so the money logic can be unit-tested without a DB or network. */
++export interface OrderRow {
++  id: number; user_id: number; total_amount: number | string;
++  payment_status: 'unpaid' | 'paid' | 'failed'; order_status: string;
++  payment_reference?: string | null;
++}
++export interface SettleDeps {
++  findByReference(ref: string): Promise<OrderRow | null>;
++  fetchTransaction(ref: string): Promise<{ status: string; amount: number; currency: string }>;
++  markPaid(ref: string): Promise<{ affectedRows: number }>;
++  markLatePayment(ref: string): Promise<{ affectedRows: number }>;
++  log: { info(...a: unknown[]): void; error(...a: unknown[]): void };
++}
++
++/**
++ * Single place that decides whether an order is paid. Used by BOTH the webhook and the
++ * verify endpoint, so the confirmation page never depends on webhook timing.
++ *  - asks Paystack directly (server-to-server) — never trusts the client or the webhook body
++ *  - checks currency AND amount against OUR order total
++ *  - idempotent: already-paid orders return immediately
++ */
++export async function settleOrderWith(d: SettleDeps, reference: string): Promise<OrderRow> {
++  const order = await d.findByReference(reference);
++  if (!order) throw new AppError('Unknown payment reference', 404);
++  if (order.payment_status === 'paid') return order;
++
++  const tx = await d.fetchTransaction(reference);
++  if (tx.status !== 'success') return order;                      // pending / abandoned / failed: nothing to settle
++
++  const expectedKobo = Math.round(Number(order.total_amount) * 100);
++  if (tx.currency !== 'NGN' || tx.amount !== expectedKobo) {
++    d.log.error('Payment amount/currency mismatch', { reference, expectedKobo, receivedKobo: tx.amount, currency: tx.currency });
++    throw new AppError('Payment amount mismatch', 409);
++  }
++
++  const res = await d.markPaid(reference);
++  if (res.affectedRows === 0) {
++    // Not unpaid+pending any more — typically the expiry job released it before the customer paid.
++    const late = await d.markLatePayment(reference);
++    d.log.error(
++      late.affectedRows
++        ? 'LATE PAYMENT on a released order: refund or re-stock + fulfil manually'
++        : 'PAID BUT ORDER NOT UPDATED: investigate manually',
++      { reference },
++    );
++  } else {
++    d.log.info('Order marked paid', reference);
++  }
++  return (await d.findByReference(reference)) ?? order;
++}
+diff --git a/backend/src/utils/AppError.ts b/backend/src/utils/AppError.ts
+new file mode 100644
+index 0000000..c3c980a
+--- /dev/null
++++ b/backend/src/utils/AppError.ts
+@@ -0,0 +1,7 @@
++/** Error that is safe to show to the client (message + HTTP status). */
++export class AppError extends Error {
++  constructor(public message: string, public statusCode = 500) {
++    super(message);
++    this.name = 'AppError';
++  }
++}
+diff --git a/backend/src/utils/paystack.ts b/backend/src/utils/paystack.ts
+index 0ee5460..09ac4df 100644
+--- a/backend/src/utils/paystack.ts
++++ b/backend/src/utils/paystack.ts
+@@ -1,56 +1,51 @@
+ import crypto from 'crypto';
+ import axios from 'axios';
+ import { env } from '../config/env';
++import { AppError } from './AppError';
++import { verifyWebhookSignature } from './webhookSignature';
+ 
+ const BASE = 'https://api.paystack.co';
+-const headers = {
+-  Authorization: `Bearer ${env.paystack.secretKey}`,
+-  'Content-Type': 'application/json',
+-};
++
++/** Built per call so a missing key is a clean 503, not a crash at import time. */
++function client() {
++  if (!env.paystack.secretKey) throw new AppError('Payments are not configured on this server', 503);
++  return axios.create({
++    baseURL: BASE,
++    timeout: 15_000,
++    headers: { Authorization: `Bearer ${env.paystack.secretKey}`, 'Content-Type': 'application/json' },
++  });
++}
+ 
+ export interface PaystackInitPayload {
+-  email:     string;
+-  amount:    number; // in kobo (₦ × 100)
++  email: string;
++  amount: number;            // kobo (₦ × 100)
++  currency: 'NGN';
+   reference: string;
+   callback_url: string;
+   metadata?: Record<string, unknown>;
+ }
++export interface PaystackInitResponse { authorization_url: string; access_code: string; reference: string }
+ 
+-export interface PaystackInitResponse {
+-  authorization_url: string;
+-  access_code:       string;
+-  reference:         string;
+-}
+-
+-/** Initialize a Paystack transaction and return the authorization URL */
+-export async function initializePayment(
+-  payload: PaystackInitPayload
+-): Promise<PaystackInitResponse> {
+-  const { data } = await axios.post(`${BASE}/transaction/initialize`, payload, { headers });
+-  if (!data.status) throw new Error(data.message ?? 'Paystack init failed');
++/** Initialize a Paystack transaction and return the hosted-checkout URL. */
++export async function initializePayment(payload: PaystackInitPayload): Promise<PaystackInitResponse> {
++  const { data } = await client().post('/transaction/initialize', payload);
++  if (!data?.status || !data?.data?.authorization_url) throw new Error(data?.message ?? 'Paystack init failed');
+   return data.data as PaystackInitResponse;
+ }
+ 
+-/** Verify a transaction by reference */
+-export async function verifyPayment(reference: string): Promise<boolean> {
+-  const { data } = await axios.get(`${BASE}/transaction/verify/${reference}`, { headers });
+-  return data.status && data.data?.status === 'success';
++/** Server-to-server lookup of a transaction (the source of truth for "was it paid, and for how much"). */
++export async function fetchTransaction(reference: string): Promise<{ status: string; amount: number; currency: string }> {
++  const { data } = await client().get(`/transaction/verify/${encodeURIComponent(reference)}`);
++  const t = data?.data;
++  if (!data?.status || !t || typeof t.status !== 'string' || typeof t.amount !== 'number' || typeof t.currency !== 'string')
++    throw new Error('Unexpected response from Paystack verify');
++  return { status: t.status, amount: t.amount, currency: t.currency };
+ }
+ 
+-/** Validate Paystack webhook signature */
+-export function validateWebhookSignature(
+-  rawBody: string,
+-  signature: string | undefined
+-): boolean {
+-  if (!signature) return false;
+-  const hash = crypto
+-    .createHmac('sha512', env.paystack.secretKey)
+-    .update(rawBody)
+-    .digest('hex');
+-  return hash === signature;
+-}
++/** `raw` must be the unparsed request body (Buffer from express.raw). */
++export const validateWebhookSignature = (raw: Buffer, signature: string | undefined) =>
++  verifyWebhookSignature(raw, signature, env.paystack.secretKey);
+ 
+-/** Generate a unique order reference */
+-export function generateReference(prefix = 'ANT'): string {
+-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+-}
++/** Unguessable, unique order reference. */
++export const generateReference = (prefix = 'ANT') =>
++  `${prefix}-${Date.now()}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+diff --git a/backend/src/utils/safeError.ts b/backend/src/utils/safeError.ts
+new file mode 100644
+index 0000000..7f5b3a8
+--- /dev/null
++++ b/backend/src/utils/safeError.ts
+@@ -0,0 +1,34 @@
++/**
++ * Turns any thrown value into something safe to log.
++ * Axios errors carry `config.headers.Authorization` (our Paystack secret) — never log them raw.
++ */
++const SECRET_RE = /sk_(?:live|test)_[A-Za-z0-9]+/g;
++const redact = (s: string) => s.replace(SECRET_RE, 'sk_***');
++
++function redactJson(value: unknown): unknown {
++  try { return JSON.parse(redact(JSON.stringify(value))); } catch { return '[unserialisable]'; }
++}
++
++export function safeError(err: unknown): Record<string, unknown> | string {
++  if (err === null || err === undefined) return String(err);
++  if (typeof err === 'string') return redact(err);
++  if (typeof err !== 'object') return redact(String(err));
++
++  const e = err as Record<string, any>;
++  const out: Record<string, unknown> = { name: e.name, message: redact(String(e.message ?? '')) };
++
++  if (e.isAxiosError) {
++    out.status = e.response?.status;
++    out.data   = redactJson(e.response?.data);   // Paystack's JSON error body — no credentials in it
++    out.url    = e.config?.url;
++    out.method = e.config?.method;
++    // deliberately NOT included: e.config (headers!), e.request
++  } else {
++    if (e.code     !== undefined) out.code     = e.code;       // e.g. ER_DUP_ENTRY
++    if (e.errno    !== undefined) out.errno    = e.errno;
++    if (e.sqlState !== undefined) out.sqlState = e.sqlState;
++    // deliberately NOT included: e.sql / e.sqlMessage (may echo user data)
++  }
++  if (process.env.NODE_ENV !== 'production' && e.stack) out.stack = redact(String(e.stack));
++  return out;
++}
+diff --git a/backend/src/utils/validate.ts b/backend/src/utils/validate.ts
+new file mode 100644
+index 0000000..8f0e097
+--- /dev/null
++++ b/backend/src/utils/validate.ts
+@@ -0,0 +1,197 @@
++import { AppError } from './AppError';
++import { CATEGORIES, SIZES, type Category, type Size } from '../constants/categories';
++
++/* Hand-rolled on purpose: no new runtime dependency, and every rule is unit-tested
++   (backend/tests/validate.test.ts). Every failure is an AppError(400). */
++
++function bad(message: string): never {
++  throw new AppError(message, 400);
++}
++
++const isObj = (v: unknown): v is Record<string, unknown> =>
++  typeof v === 'object' && v !== null && !Array.isArray(v);
++
++/** Required single-line text: strips control characters, collapses whitespace, enforces length. */
++function line(v: unknown, field: string, min: number, max: number): string {
++  if (typeof v !== 'string') return bad(`${field} must be text`);
++  const s = v.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim();
++  if (s.length < min || s.length > max) return bad(`${field} must be ${min}-${max} characters`);
++  return s;
++}
++
++/** Multi-line text (keeps newlines). */
++function block(v: unknown, field: string, max: number): string {
++  if (typeof v !== 'string') return bad(`${field} must be text`);
++  const s = v.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
++  if (s.length > max) return bad(`${field} must be at most ${max} characters`);
++  return s;
++}
++
++/** Accepts a number or a string of digits; rejects floats, negatives, NaN, junk. */
++function toInt(v: unknown): number {
++  if (typeof v === 'number') return v;
++  if (typeof v === 'string' && /^\d{1,10}$/.test(v)) return Number(v);
++  return NaN;
++}
++
++export function parseId(v: unknown, field = 'id'): number {
++  const n = toInt(v);
++  if (!Number.isInteger(n) || n <= 0 || n > 2_147_483_647) return bad(`Invalid ${field}`);
++  return n;
++}
++
++/* ── Cart ─────────────────────────────────────────────────────────── */
++
++export interface CartLine { variant_id: number; quantity: number }
++
++export const MAX_LINES = 20;
++export const MAX_QTY_PER_VARIANT = 10;
++
++/**
++ * Validates and normalises the cart sent by the client.
++ * Rejects zero / negative / fractional / non-numeric quantities (the negative-quantity price exploit),
++ * merges duplicate variants, caps size, and sorts by variant id so row locks are always taken
++ * in the same order (prevents deadlocks).
++ */
++export function parseCartItems(raw: unknown): CartLine[] {
++  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_LINES)
++    return bad(`items must be a non-empty array (max ${MAX_LINES})`);
++
++  const merged = new Map<number, number>();
++  for (const it of raw as unknown[]) {
++    const rec = isObj(it) ? it : {};
++    const variant_id = toInt(rec.variant_id);
++    const quantity   = toInt(rec.quantity);
++    if (!Number.isInteger(variant_id) || variant_id <= 0) return bad('Invalid variant_id');
++    if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_QTY_PER_VARIANT)
++      return bad(`quantity must be a whole number between 1 and ${MAX_QTY_PER_VARIANT}`);
++    const next = (merged.get(variant_id) ?? 0) + quantity;
++    if (next > MAX_QTY_PER_VARIANT) return bad(`Maximum ${MAX_QTY_PER_VARIANT} per item`);
++    merged.set(variant_id, next);
++  }
++  return [...merged].map(([variant_id, quantity]) => ({ variant_id, quantity }))
++                    .sort((a, b) => a.variant_id - b.variant_id);
++}
++
++/* ── Shipping ─────────────────────────────────────────────────────── */
++
++/**
++ * Accepts either a structured `shipping` object (preferred) or the legacy `shipping_address` string.
++ * Returns the single string stored in orders.shipping_address.
++ */
++export function parseShipping(body: unknown): string {
++  if (!isObj(body)) return bad('Request body required');
++
++  if (isObj(body.shipping)) {
++    const s = body.shipping;
++    const full_name = line(s.full_name, 'Full name', 2, 100);
++    const phone     = line(s.phone, 'Phone number', 7, 20);
++    if (!/^\+?[0-9][0-9 -]{6,18}$/.test(phone)) return bad('Enter a valid phone number');
++    const address = line(s.address, 'Street address', 5, 200);
++    const city    = line(s.city, 'City', 2, 60);
++    const state   = line(s.state, 'State', 2, 60);
++    return `${full_name}, ${phone} — ${address}, ${city}, ${state}`;
++  }
++  if (typeof body.shipping_address === 'string') return line(body.shipping_address, 'Shipping address', 10, 500);
++  return bad('Shipping details are required');
++}
++
++/* ── Catalogue ────────────────────────────────────────────────────── */
++
++export interface ProductInput {
++  name: string; slug: string; description: string | null; base_price: number;
++  is_preorder: boolean; category: Category; image_url: string | null;
++}
++export interface VariantInput { sku: string; size: Size; color: string; stock_quantity: number }
++
++export function parseCategoryQuery(v: unknown): string | undefined {
++  if (v === undefined || v === '') return undefined;
++  if (typeof v !== 'string' || v.length > 30) return bad('Invalid category');
++  return v;                       // unknown-but-well-formed values simply match no products
++}
++
++export function parseProductInput(body: unknown, partial: false): ProductInput;
++export function parseProductInput(body: unknown, partial: true): Partial<ProductInput>;
++export function parseProductInput(body: unknown, partial: boolean): Partial<ProductInput> {
++  if (!isObj(body)) return bad('Request body required');
++  const out: Partial<ProductInput> = {};
++  const present = (k: string): boolean => {
++    if (body[k] !== undefined) return true;
++    if (!partial && ['name', 'slug', 'base_price', 'category'].includes(k)) return bad(`${k} is required`);
++    return false;
++  };
++
++  if (present('name')) out.name = line(body.name, 'name', 1, 100);
++
++  if (present('slug')) {
++    const slug = line(body.slug, 'slug', 1, 100).toLowerCase();
++    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return bad('slug may contain lowercase letters, numbers and single hyphens only');
++    out.slug = slug;
++  }
++
++  if (present('base_price')) {
++    const p = body.base_price;
++    const n = typeof p === 'number' ? p : typeof p === 'string' && /^\d+(\.\d{1,2})?$/.test(p) ? Number(p) : NaN;
++    // reject (never silently round) a price with more than 2 decimals, for numbers and strings alike
++    const hasTooManyDecimals = Number.isFinite(n) && Math.abs(n * 100 - Math.round(n * 100)) > 1e-6;
++    if (!Number.isFinite(n) || n <= 0 || n > 99_999_999.99 || hasTooManyDecimals)
++      return bad('base_price must be a positive number with at most 2 decimals');
++    out.base_price = Math.round(n * 100) / 100;
++  }
++
++  if (present('category')) {
++    if (typeof body.category !== 'string' || !(CATEGORIES as readonly string[]).includes(body.category))
++      return bad(`category must be one of: ${CATEGORIES.join(', ')}`);
++    out.category = body.category as Category;
++  }
++
++  if (present('description')) {
++    out.description = body.description === null ? null : block(body.description, 'description', 5000) || null;
++  }
++
++  if (present('is_preorder')) {
++    if (typeof body.is_preorder !== 'boolean') return bad('is_preorder must be true or false');
++    out.is_preorder = body.is_preorder;
++  }
++
++  if (present('image_url')) {
++    const u = body.image_url;
++    if (u === null || u === '') out.image_url = null;
++    else {
++      if (typeof u !== 'string' || u.length > 500) return bad('image_url must be a URL of at most 500 characters');
++      let parsed: URL;
++      try { parsed = new URL(u); } catch { return bad('image_url must be a valid URL'); }
++      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return bad('image_url must start with http:// or https://');
++      out.image_url = u;
++    }
++  }
++
++  if (!partial) {
++    out.description ??= null;
++    out.image_url   ??= null;
++    out.is_preorder ??= false;
++  } else if (Object.keys(out).length === 0) {
++    return bad('No valid fields to update');
++  }
++  return out;
++}
++
++export function parseVariantInput(body: unknown): VariantInput {
++  if (!isObj(body)) return bad('Request body required');
++
++  const sku = line(body.sku, 'sku', 3, 50);
++  if (!/^[A-Za-z0-9._-]+$/.test(sku)) return bad('sku may contain letters, numbers, dot, dash and underscore only');
++
++  if (typeof body.size !== 'string' || !(SIZES as readonly string[]).includes(body.size))
++    return bad(`size must be one of: ${SIZES.join(', ')}`);
++
++  const color = line(body.color, 'color', 1, 30);
++
++  let stock_quantity = 0;
++  if (body.stock_quantity !== undefined) {
++    stock_quantity = toInt(body.stock_quantity);
++    if (!Number.isInteger(stock_quantity) || stock_quantity < 0 || stock_quantity > 100_000)
++      return bad('stock_quantity must be a whole number between 0 and 100000');
++  }
++  return { sku, size: body.size as Size, color, stock_quantity };
++}
+diff --git a/backend/src/utils/webhookSignature.ts b/backend/src/utils/webhookSignature.ts
+new file mode 100644
+index 0000000..898290d
+--- /dev/null
++++ b/backend/src/utils/webhookSignature.ts
+@@ -0,0 +1,15 @@
++import crypto from 'crypto';
++
++/**
++ * Verifies a Paystack webhook signature.
++ * IMPORTANT: `raw` must be the exact bytes Paystack sent (express.raw() Buffer),
++ * not JSON.stringify(parsedBody) — re-serialising never reproduces the original bytes.
++ */
++export function verifyWebhookSignature(raw: Buffer, signature: string | undefined, secret: string): boolean {
++  // An empty secret would let anyone forge a "valid" HMAC, so treat it as a hard failure.
++  if (!secret || !signature || !Buffer.isBuffer(raw)) return false;
++  if (!/^[0-9a-f]{128}$/i.test(signature)) return false;            // sha512 hex digest = 128 chars
++  const expected = crypto.createHmac('sha512', secret).update(raw).digest();
++  const given    = Buffer.from(signature, 'hex');
++  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
++}
+diff --git a/backend/tests/buildEnv.test.ts b/backend/tests/buildEnv.test.ts
+new file mode 100644
+index 0000000..4bb66e7
+--- /dev/null
++++ b/backend/tests/buildEnv.test.ts
+@@ -0,0 +1,43 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { buildEnv } from '../src/config/buildEnv';
++
++const GOOD_SECRET = 'x'.repeat(48);
++const base = { JWT_SECRET: GOOD_SECRET, DB_PASSWORD: 'pw' };
++
++test('boots with a real JWT secret and sensible local defaults', () => {
++  const { env, warnings } = buildEnv(base);
++  assert.equal(env.port, 4000); assert.equal(env.clientUrl, 'http://localhost:5173'); assert.equal(env.trustProxy, 0); assert.equal(env.orderHoldMinutes, 30);
++  assert.ok(warnings.some((w) => /PAYSTACK_SECRET_KEY/.test(w)));
++});
++
++test('regression: a missing JWT_SECRET stops the server (no public fallback string)', () => {
++  assert.throws(() => buildEnv({}), /JWT_SECRET/);
++  assert.throws(() => buildEnv({ JWT_SECRET: '' }), /JWT_SECRET/);
++  assert.throws(() => buildEnv({ JWT_SECRET: '   ' }), /JWT_SECRET/);
++});
++
++test('short and placeholder secrets are rejected, including the old built-in fallback', () => {
++  assert.throws(() => buildEnv({ JWT_SECRET: 'short' }), /at least 32/);
++  assert.throws(() => buildEnv({ JWT_SECRET: 'dev-secret-change-this-dev-secret-change-this' }), /placeholder/);
++  assert.throws(() => buildEnv({ JWT_SECRET: 'change_this_to_a_64_char_random_secret_xxxxxxxx' }), /placeholder/);
++});
++
++test('production demands CLIENT_URL, a Paystack key and a DB password; warns about root and http', () => {
++  const prod = { ...base, NODE_ENV: 'production' };
++  assert.throws(() => buildEnv({ ...prod, PAYSTACK_SECRET_KEY: 'sk_live_x' }), /CLIENT_URL/);
++  assert.throws(() => buildEnv({ ...prod, CLIENT_URL: 'https://shop.example.com' }), /PAYSTACK_SECRET_KEY/);
++  assert.throws(() => buildEnv({ ...prod, CLIENT_URL: 'https://shop.example.com', PAYSTACK_SECRET_KEY: 'sk_live_x', DB_PASSWORD: '' }), /DB_PASSWORD/);
++  const { env, warnings } = buildEnv({ ...prod, CLIENT_URL: 'https://shop.example.com/', PAYSTACK_SECRET_KEY: 'sk_live_x' });
++  assert.equal(env.clientUrl, 'https://shop.example.com');       // normalised to a bare origin so CORS matches exactly
++  assert.equal(env.trustProxy, 1);
++  assert.ok(warnings.some((w) => /root/.test(w)));
++  assert.ok(buildEnv({ ...prod, CLIENT_URL: 'http://shop.example.com', PAYSTACK_SECRET_KEY: 'sk_live_x', DB_USER: 'ant_app' }).warnings.some((w) => /https/.test(w)));
++});
++
++test('numeric settings are validated', () => {
++  assert.throws(() => buildEnv({ ...base, PORT: 'abc' }), /PORT/);
++  assert.throws(() => buildEnv({ ...base, ORDER_HOLD_MINUTES: '2' }), /ORDER_HOLD_MINUTES/);
++  assert.equal(buildEnv({ ...base, ORDER_HOLD_MINUTES: '45', TRUST_PROXY: '2' }).env.orderHoldMinutes, 45);
++  assert.throws(() => buildEnv({ ...base, CLIENT_URL: 'not a url' }), /CLIENT_URL/);
++});
+diff --git a/backend/tests/categories.sync.test.ts b/backend/tests/categories.sync.test.ts
+new file mode 100644
+index 0000000..18a6b61
+--- /dev/null
++++ b/backend/tests/categories.sync.test.ts
+@@ -0,0 +1,20 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'fs';
++import path from 'path';
++import { CATEGORIES } from '../src/constants/categories';
++
++// `npm test` runs from backend/, so the repo root is one level up; fall back to the file location.
++const root = [path.resolve(process.cwd(), '..'), path.resolve(__dirname, '../..')]
++  .find((c) => fs.existsSync(path.join(c, 'database/schema.sql'))) ?? path.resolve(__dirname, '../..');
++const list = (src: string) => [...src.matchAll(/'([a-z]+)'/g)].map((m) => m[1]);
++
++test('backend CATEGORIES, schema.sql ENUM and frontend constants stay identical', () => {
++  const schema = fs.readFileSync(path.join(root, 'database/schema.sql'), 'utf8');
++  const enumSrc = /category\s+ENUM\(([^)]*)\)/.exec(schema)?.[1] ?? '';
++  assert.deepEqual(list(enumSrc), [...CATEGORIES], 'schema.sql products.category ENUM differs from backend/src/constants/categories.ts');
++
++  const front = fs.readFileSync(path.join(root, 'frontend/src/constants/categories.ts'), 'utf8');
++  const ids = [...front.matchAll(/id:\s*'([a-z]+)'/g)].map((m) => m[1]);
++  assert.deepEqual(ids, [...CATEGORIES], 'frontend/src/constants/categories.ts differs from backend/src/constants/categories.ts');
++});
+diff --git a/backend/tests/errorHandler.test.ts b/backend/tests/errorHandler.test.ts
+new file mode 100644
+index 0000000..6ca3b24
+--- /dev/null
++++ b/backend/tests/errorHandler.test.ts
+@@ -0,0 +1,31 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { AppError } from '../src/utils/AppError';
++import { errorHandler } from '../src/middleware/errorHandler';
++
++const run = (err: unknown) => {
++  let status = 0; let body: any;
++  const res: any = { status(s: number) { status = s; return this; }, json(b: unknown) { body = b; return this; } };
++  const orig = console.error; console.error = () => {};              // the handler logs unexpected errors
++  try { errorHandler(err, {} as any, res, () => {}); } finally { console.error = orig; }
++  return { status, body };
++};
++
++test('AppError → its own status and message', () => {
++  assert.deepEqual(run(new AppError('Nope', 418)), { status: 418, body: { success: false, message: 'Nope' } });
++});
++test('malformed JSON → 400, oversized body → 413', () => {
++  assert.equal(run(Object.assign(new SyntaxError('x'), { type: 'entity.parse.failed' })).status, 400);
++  assert.equal(run(Object.assign(new Error('x'), { type: 'entity.too.large' })).status, 413);
++});
++test('MySQL constraint errors map to 4xx instead of 500', () => {
++  assert.equal(run(Object.assign(new Error('x'), { code: 'ER_DUP_ENTRY' })).status, 409);
++  assert.equal(run(Object.assign(new Error('x'), { code: 'ER_ROW_IS_REFERENCED_2' })).status, 409);
++  assert.equal(run(Object.assign(new Error('x'), { code: 'ER_NO_REFERENCED_ROW_2' })).status, 400);
++  assert.equal(run(Object.assign(new Error('x'), { code: 'ER_CHECK_CONSTRAINT_VIOLATED' })).status, 400);
++});
++test('anything else → generic 500 with no internal detail', () => {
++  const r = run(new Error('connect ECONNREFUSED 10.0.0.5:3306 password=hunter2'));
++  assert.equal(r.status, 500);
++  assert.deepEqual(r.body, { success: false, message: 'Internal server error' });
++});
+diff --git a/backend/tests/orderTx.test.ts b/backend/tests/orderTx.test.ts
+new file mode 100644
+index 0000000..8a866e8
+--- /dev/null
++++ b/backend/tests/orderTx.test.ts
+@@ -0,0 +1,127 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { AppError } from '../src/utils/AppError';
++import { createOrderWithReservation, cancelUnpaidOrder, type TxConn } from '../src/models/orderTx';
++
++/**
++ * In-memory stand-in for MySQL that understands exactly the statements orderTx.ts issues.
++ * It verifies control flow (locking order, affectedRows checks, rollback, restock) — NOT the SQL itself,
++ * which still needs a run against a real MySQL (see README notes).
++ */
++class FakeDb {
++  products = new Map<number, { price: number; pre: boolean }>();
++  variants = new Map<number, { product_id: number; stock: number }>();
++  orders: { id: number; user_id: number; total: number; reference: string; shipping: string; hold: number; payment_status: string; order_status: string }[] = [];
++  items: { order_id: number; variant_id: number; quantity: number; price: number }[] = [];
++  raceOnUpdate = false;          // simulate someone else taking the stock between check and update
++  conns: FakeConn[] = [];
++  private seq = 100;
++  state() { return { v: [...this.variants], o: this.orders, i: this.items }; }
++  restore(s: ReturnType<FakeDb['state']>) { this.variants = new Map(s.v); this.orders = s.o; this.items = s.i; }
++  conn() { const c = new FakeConn(this); this.conns.push(c); return c; }
++  nextId() { return ++this.seq; }
++}
++class FakeConn implements TxConn {
++  released = false; committed = false; rolledBack = false; private snap?: string;
++  constructor(private db: FakeDb) {}
++  async beginTransaction() { this.snap = JSON.stringify(this.db.state()); }
++  async commit() { this.committed = true; this.snap = undefined; }
++  async rollback() { this.rolledBack = true; if (this.snap) this.db.restore(JSON.parse(this.snap)); this.snap = undefined; }
++  release() { this.released = true; }
++  async execute(sql: string, p: unknown[] = []): Promise<[any, unknown]> {
++    const q = sql.replace(/\s+/g, ' ').trim(); const db = this.db;
++    if (q.startsWith('SELECT pv.stock_quantity') && q.includes('FOR UPDATE')) {
++      const v = db.variants.get(Number(p[0])); if (!v) return [[], null];
++      const pr = db.products.get(v.product_id)!;
++      return [[{ stock_quantity: v.stock, base_price: pr.price.toFixed(2), is_preorder: pr.pre ? 1 : 0 }], null];
++    }
++    if (q.startsWith('UPDATE product_variants SET stock_quantity = stock_quantity - ?')) {
++      const [qty, id, min] = p as number[]; const v = db.variants.get(id);
++      if (db.raceOnUpdate || !v || v.stock < min) return [{ affectedRows: 0 }, null];
++      v.stock -= qty; return [{ affectedRows: 1 }, null];
++    }
++    if (q.startsWith('INSERT INTO orders')) {
++      const [user_id, total, reference, shipping, hold] = p as [number, number, string, string, number];
++      const id = db.nextId(); db.orders.push({ id, user_id, total, reference, shipping, hold, payment_status: 'unpaid', order_status: 'pending' });
++      return [{ insertId: id, affectedRows: 1 }, null];
++    }
++    if (q.startsWith('INSERT INTO order_items')) {
++      const [order_id, variant_id, quantity, price] = p as number[]; db.items.push({ order_id, variant_id, quantity, price }); return [{ affectedRows: 1 }, null];
++    }
++    if (q.startsWith('SELECT id FROM orders WHERE id = ?') && q.includes('FOR UPDATE')) {
++      const o = db.orders.find((x) => x.id === p[0] && x.payment_status === 'unpaid' && x.order_status === 'pending'); return [o ? [{ id: o.id }] : [], null];
++    }
++    if (q.startsWith('UPDATE product_variants pv JOIN order_items oi')) {
++      for (const it of db.items.filter((i) => i.order_id === p[0])) { const v = db.variants.get(it.variant_id)!; if (!db.products.get(v.product_id)!.pre) v.stock += it.quantity; }
++      return [{ affectedRows: 1 }, null];
++    }
++    if (q.startsWith("UPDATE orders SET order_status = 'cancelled'")) {
++      const o = db.orders.find((x) => x.id === p[0])!; o.order_status = 'cancelled'; o.payment_status = 'failed'; return [{ affectedRows: 1 }, null];
++    }
++    throw new Error('FakeDb: unexpected SQL → ' + q);
++  }
++}
++const seed = () => {
++  const db = new FakeDb();
++  db.products.set(1, { price: 47500, pre: false }); db.products.set(2, { price: 18500, pre: false }); db.products.set(3, { price: 65000, pre: true });
++  db.variants.set(10, { product_id: 1, stock: 5 }); db.variants.set(20, { product_id: 2, stock: 10 }); db.variants.set(30, { product_id: 3, stock: 0 });
++  return db;
++};
++const args = (lines: { variant_id: number; quantity: number }[]) => ({ userId: 7, shipping: 'Ada, 0801 — 14 St, Lagos, Lagos', reference: 'ANT-REF-1', lines, holdMinutes: 30 });
++const status = (code: number) => (e: unknown) => e instanceof AppError && e.statusCode === code;
++
++test('happy path: total is priced from the DB, stock is reserved, transaction committed, connection released', async () => {
++  const db = seed(); const c = db.conn();
++  const r = await createOrderWithReservation(c, args([{ variant_id: 10, quantity: 2 }, { variant_id: 20, quantity: 1 }]));
++  assert.equal(r.total, 47500 * 2 + 18500);
++  assert.equal(db.variants.get(10)!.stock, 3); assert.equal(db.variants.get(20)!.stock, 9);
++  assert.equal(db.orders.length, 1); assert.equal(db.orders[0].hold, 30);
++  assert.deepEqual(db.items.map((i) => [i.variant_id, i.quantity, i.price]), [[10, 2, 47500], [20, 1, 18500]]);
++  assert.ok(c.committed && c.released && !c.rolledBack);
++});
++
++test('insufficient stock on a later line rolls back EVERYTHING (earlier reservations are undone)', async () => {
++  const db = seed(); const c = db.conn();
++  await assert.rejects(() => createOrderWithReservation(c, args([{ variant_id: 10, quantity: 2 }, { variant_id: 20, quantity: 11 }])), status(409));
++  assert.equal(db.variants.get(10)!.stock, 5); assert.equal(db.variants.get(20)!.stock, 10);
++  assert.equal(db.orders.length, 0); assert.equal(db.items.length, 0);
++  assert.ok(c.rolledBack && c.released && !c.committed);
++});
++
++test('regression: the conditional UPDATE losing a race (affectedRows 0) now aborts the order instead of overselling', async () => {
++  const db = seed(); db.raceOnUpdate = true; const c = db.conn();
++  await assert.rejects(() => createOrderWithReservation(c, args([{ variant_id: 10, quantity: 1 }])), status(409));
++  assert.equal(db.orders.length, 0); assert.ok(c.rolledBack);
++});
++
++test('pre-order products can be ordered beyond stock and do not consume stock', async () => {
++  const db = seed(); const c = db.conn();
++  const r = await createOrderWithReservation(c, args([{ variant_id: 30, quantity: 3 }]));
++  assert.equal(r.total, 195000); assert.equal(db.variants.get(30)!.stock, 0); assert.ok(c.committed);
++});
++
++test('unknown variant → 404 and nothing is written', async () => {
++  const db = seed(); const c = db.conn();
++  await assert.rejects(() => createOrderWithReservation(c, args([{ variant_id: 999, quantity: 1 }])), status(404));
++  assert.equal(db.orders.length, 0); assert.ok(c.released);
++});
++
++test('cancelUnpaidOrder restores reserved stock once; calling it again is a no-op', async () => {
++  const db = seed();
++  const { orderId } = await createOrderWithReservation(db.conn(), args([{ variant_id: 10, quantity: 2 }, { variant_id: 30, quantity: 1 }]));
++  assert.equal(db.variants.get(10)!.stock, 3);
++  assert.equal(await cancelUnpaidOrder(db.conn(), orderId), true);
++  assert.equal(db.variants.get(10)!.stock, 5); assert.equal(db.variants.get(30)!.stock, 0);
++  assert.deepEqual([db.orders[0].order_status, db.orders[0].payment_status], ['cancelled', 'failed']);
++  assert.equal(await cancelUnpaidOrder(db.conn(), orderId), false);
++  assert.equal(db.variants.get(10)!.stock, 5);              // not restocked twice
++});
++
++test('a paid order can never be cancelled/restocked by the expiry job', async () => {
++  const db = seed();
++  const { orderId } = await createOrderWithReservation(db.conn(), args([{ variant_id: 10, quantity: 2 }]));
++  db.orders[0].payment_status = 'paid'; db.orders[0].order_status = 'processing';
++  const c = db.conn();
++  assert.equal(await cancelUnpaidOrder(c, orderId), false);
++  assert.equal(db.variants.get(10)!.stock, 3); assert.ok(c.released);
++});
+diff --git a/backend/tests/safeError.test.ts b/backend/tests/safeError.test.ts
+new file mode 100644
+index 0000000..450a6f5
+--- /dev/null
++++ b/backend/tests/safeError.test.ts
+@@ -0,0 +1,27 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { safeError } from '../src/utils/safeError';
++
++test('an axios-shaped error never leaks the Authorization header / secret key', () => {
++  const err: any = new Error('Request failed with status code 401 (key sk_live_ABCDEF123456)');
++  err.name = 'AxiosError'; err.isAxiosError = true;
++  err.config = { url: '/transaction/initialize', method: 'post', headers: { Authorization: 'Bearer sk_live_ABCDEF123456' } };
++  err.response = { status: 401, data: { status: false, message: 'Invalid key sk_live_ABCDEF123456' } };
++  const out = JSON.stringify(safeError(err));
++  assert.ok(!out.includes('sk_live_ABCDEF123456'), 'secret leaked: ' + out);
++  assert.ok(!out.includes('Authorization'));
++  assert.match(out, /401/);
++  assert.match(out, /initialize/);
++});
++
++test('mysql-style errors keep the code but drop the SQL text', () => {
++  const out: any = safeError(Object.assign(new Error('Duplicate entry'), { code: 'ER_DUP_ENTRY', errno: 1062, sqlState: '23000', sql: "INSERT INTO users … 'secret@x.com'", sqlMessage: "Duplicate entry 'secret@x.com'" }));
++  assert.equal(out.code, 'ER_DUP_ENTRY');
++  assert.ok(!JSON.stringify(out).includes('secret@x.com'));
++});
++
++test('strings, nullish and non-objects are handled; secrets in strings are redacted', () => {
++  assert.equal(safeError('boom sk_test_abc123'), 'boom sk_***');
++  assert.equal(safeError(undefined), 'undefined');
++  assert.equal(safeError(42), '42');
++});
+diff --git a/backend/tests/settle.test.ts b/backend/tests/settle.test.ts
+new file mode 100644
+index 0000000..c658edd
+--- /dev/null
++++ b/backend/tests/settle.test.ts
+@@ -0,0 +1,72 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { AppError } from '../src/utils/AppError';
++import { settleOrderWith, type OrderRow, type SettleDeps } from '../src/services/settle';
++
++function harness(order: Partial<OrderRow> | null, tx: { status: string; amount: number; currency: string }, opts: { markPaidRows?: number; lateRows?: number } = {}) {
++  const calls: string[] = [];
++  const logs: { level: string; msg: string }[] = [];
++  let row: OrderRow | null = order && { id: 1, user_id: 7, total_amount: '65000.00', payment_status: 'unpaid', order_status: 'pending', payment_reference: 'REF', ...order };
++  const deps: SettleDeps = {
++    findByReference: async () => row,
++    fetchTransaction: async () => { calls.push('fetch'); return tx; },
++    markPaid: async () => { calls.push('markPaid'); const n = opts.markPaidRows ?? 1; if (n && row) row = { ...row, payment_status: 'paid', order_status: 'processing' }; return { affectedRows: n }; },
++    markLatePayment: async () => { calls.push('late'); const n = opts.lateRows ?? 0; if (n && row) row = { ...row, payment_status: 'paid' }; return { affectedRows: n }; },
++    log: { info: (...a) => logs.push({ level: 'info', msg: String(a[0]) }), error: (...a) => logs.push({ level: 'error', msg: String(a[0]) }) },
++  };
++  return { deps, calls, logs, get row() { return row; } };
++}
++
++test('genuine successful payment for the exact amount marks the order paid', async () => {
++  const h = harness({}, { status: 'success', amount: 6_500_000, currency: 'NGN' });
++  const out = await settleOrderWith(h.deps, 'REF');
++  assert.deepEqual(h.calls, ['fetch', 'markPaid']);
++  assert.equal(out.payment_status, 'paid');
++});
++
++test('idempotent: an already-paid order is returned without calling Paystack again', async () => {
++  const h = harness({ payment_status: 'paid', order_status: 'shipped' }, { status: 'success', amount: 6_500_000, currency: 'NGN' });
++  const out = await settleOrderWith(h.deps, 'REF');
++  assert.deepEqual(h.calls, []);
++  assert.equal(out.order_status, 'shipped');          // a duplicate webhook can't regress a shipped order
++});
++
++test('paying less than the order total is refused (amount mismatch → 409)', async () => {
++  const h = harness({}, { status: 'success', amount: 950_000, currency: 'NGN' });
++  await assert.rejects(() => settleOrderWith(h.deps, 'REF'), (e: unknown) => e instanceof AppError && e.statusCode === 409);
++  assert.ok(!h.calls.includes('markPaid'));
++});
++
++test('wrong currency is refused', async () => {
++  const h = harness({}, { status: 'success', amount: 6_500_000, currency: 'USD' });
++  await assert.rejects(() => settleOrderWith(h.deps, 'REF'), (e: unknown) => e instanceof AppError && e.statusCode === 409);
++});
++
++test('pending / abandoned / failed transactions are not settled', async () => {
++  for (const status of ['abandoned', 'failed', 'ongoing', 'pending']) {
++    const h = harness({}, { status, amount: 6_500_000, currency: 'NGN' });
++    const out = await settleOrderWith(h.deps, 'REF');
++    assert.equal(out.payment_status, 'unpaid');
++    assert.ok(!h.calls.includes('markPaid'));
++  }
++});
++
++test('unknown reference → 404', async () => {
++  const h = harness(null, { status: 'success', amount: 1, currency: 'NGN' });
++  await assert.rejects(() => settleOrderWith(h.deps, 'NOPE'), (e: unknown) => e instanceof AppError && e.statusCode === 404);
++});
++
++test('payment arriving for an order already released by the expiry job is flagged, not silently lost', async () => {
++  const h = harness({ payment_status: 'failed', order_status: 'cancelled' }, { status: 'success', amount: 6_500_000, currency: 'NGN' }, { markPaidRows: 0, lateRows: 1 });
++  const out = await settleOrderWith(h.deps, 'REF');
++  assert.deepEqual(h.calls, ['fetch', 'markPaid', 'late']);
++  assert.equal(out.payment_status, 'paid');
++  assert.equal(out.order_status, 'cancelled');         // paid + cancelled = needs a human
++  assert.ok(h.logs.some((l) => l.level === 'error' && /LATE PAYMENT/.test(l.msg)));
++});
++
++test('if even the late-payment flag cannot be written, an error is logged', async () => {
++  const h = harness({}, { status: 'success', amount: 6_500_000, currency: 'NGN' }, { markPaidRows: 0, lateRows: 0 });
++  await settleOrderWith(h.deps, 'REF');
++  assert.ok(h.logs.some((l) => l.level === 'error' && /PAID BUT ORDER NOT UPDATED/.test(l.msg)));
++});
+diff --git a/backend/tests/validate.test.ts b/backend/tests/validate.test.ts
+new file mode 100644
+index 0000000..08fe45c
+--- /dev/null
++++ b/backend/tests/validate.test.ts
+@@ -0,0 +1,109 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { AppError } from '../src/utils/AppError';
++import { parseCartItems, parseShipping, parseProductInput, parseVariantInput, parseId, parseCategoryQuery } from '../src/utils/validate';
++
++const rejects = (fn: () => unknown, status = 400) =>
++  assert.throws(fn, (e: unknown) => e instanceof AppError && e.statusCode === status);
++
++test('cart: valid items are normalised, merged and sorted by variant id', () => {
++  const lines = parseCartItems([{ variant_id: 9, quantity: 1 }, { variant_id: 2, quantity: 2 }, { variant_id: 9, quantity: 3 }]);
++  assert.deepEqual(lines, [{ variant_id: 2, quantity: 2 }, { variant_id: 9, quantity: 4 }]);
++});
++
++test('cart: the negative-quantity price exploit is rejected', () => {
++  rejects(() => parseCartItems([{ variant_id: 1, quantity: 1 }, { variant_id: 2, quantity: -3 }]));
++});
++
++test('cart: zero, fractional, huge, NaN, string-garbage and missing quantities are rejected', () => {
++  for (const q of [0, 0.5, 11, Number.NaN, Infinity, 'abc', '-1', '1.5', null, undefined, {}, [1]])
++    rejects(() => parseCartItems([{ variant_id: 1, quantity: q }]));
++});
++
++test('cart: bad variant ids are rejected', () => {
++  for (const id of [0, -1, 1.2, 'x', null, undefined]) rejects(() => parseCartItems([{ variant_id: id, quantity: 1 }]));
++});
++
++test('cart: duplicate lines cannot be used to exceed the per-item cap', () => {
++  rejects(() => parseCartItems([{ variant_id: 1, quantity: 6 }, { variant_id: 1, quantity: 6 }]));
++});
++
++test('cart: empty, oversized and non-array carts are rejected', () => {
++  rejects(() => parseCartItems([]));
++  rejects(() => parseCartItems(Array.from({ length: 21 }, (_, i) => ({ variant_id: i + 1, quantity: 1 }))));
++  for (const v of [undefined, null, {}, 'x', 5]) rejects(() => parseCartItems(v));
++});
++
++test('cart: numeric strings from forms are accepted', () => {
++  assert.deepEqual(parseCartItems([{ variant_id: '4', quantity: '2' }]), [{ variant_id: 4, quantity: 2 }]);
++});
++
++test('shipping: structured object is validated and joined into one string', () => {
++  const s = parseShipping({ shipping: { full_name: ' Ada  Obi ', phone: '0801 234 5678', address: '14 Bode Thomas St', city: 'Lagos', state: 'Lagos' } });
++  assert.equal(s, 'Ada Obi, 0801 234 5678 — 14 Bode Thomas St, Lagos, Lagos');
++});
++
++test('shipping: rejects missing fields, bad phone, oversize and non-text', () => {
++  const ok = { full_name: 'Ada Obi', phone: '08012345678', address: '14 Bode Thomas St', city: 'Lagos', state: 'Lagos' };
++  rejects(() => parseShipping({}));
++  rejects(() => parseShipping(null));
++  rejects(() => parseShipping({ shipping: { ...ok, phone: 'call me' } }));
++  rejects(() => parseShipping({ shipping: { ...ok, address: 'x'.repeat(201) } }));
++  rejects(() => parseShipping({ shipping: { ...ok, city: 123 } }));
++  rejects(() => parseShipping({ shipping: { ...ok, full_name: '' } }));
++});
++
++test('shipping: strips control characters; legacy string still works but is bounded', () => {
++  assert.equal(parseShipping({ shipping_address: 'Ada Obi,\u0000 08012345678 — 14 Bode Thomas St' }), 'Ada Obi, 08012345678 — 14 Bode Thomas St');
++  rejects(() => parseShipping({ shipping_address: 'x'.repeat(501) }));
++  rejects(() => parseShipping({ shipping_address: 'short' }));
++});
++
++test('product create: valid input, defaults applied', () => {
++  const p = parseProductInput({ name: 'Adire Tee', slug: 'Adire-Tee', base_price: '18500.5', category: 'raw' }, false);
++  assert.deepEqual(p, { name: 'Adire Tee', slug: 'adire-tee', base_price: 18500.5, category: 'raw', description: null, image_url: null, is_preorder: false });
++});
++
++test('product create: required fields, category enum, price rules, slug and URL rules', () => {
++  const ok = { name: 'A', slug: 'a', base_price: 100, category: 'raw' };
++  for (const k of ['name', 'slug', 'base_price', 'category']) { const c: any = { ...ok }; delete c[k]; rejects(() => parseProductInput(c, false)); }
++  rejects(() => parseProductInput({ ...ok, category: 'corporate' }, false));          // old taxonomy
++  rejects(() => parseProductInput({ ...ok, base_price: -5000 }, false));
++  rejects(() => parseProductInput({ ...ok, base_price: 0 }, false));
++  rejects(() => parseProductInput({ ...ok, base_price: 100.123 }, false));
++  rejects(() => parseProductInput({ ...ok, base_price: 1e12 }, false));
++  rejects(() => parseProductInput({ ...ok, slug: 'Bad Slug!' }, false));
++  rejects(() => parseProductInput({ ...ok, image_url: 'javascript:alert(1)' }, false));
++  rejects(() => parseProductInput({ ...ok, image_url: 'not a url' }, false));
++  rejects(() => parseProductInput({ ...ok, is_preorder: 'yes' }, false));
++  assert.equal(parseProductInput({ ...ok, image_url: 'https://cdn.example.com/a.webp' }, false).image_url, 'https://cdn.example.com/a.webp');
++});
++
++test('prices: exact 2-decimal values pass (including float-awkward ones); 3 decimals are rejected, never rounded', () => {
++  for (const p of [0.1, 0.3, 18500.5, 47500, 19.99, '99.90']) assert.ok(parseProductInput({ name: 'A', slug: 'a', base_price: p, category: 'raw' }, false).base_price > 0);
++  for (const p of [100.123, '100.123', 0.001]) rejects(() => parseProductInput({ name: 'A', slug: 'a', base_price: p, category: 'raw' }, false));
++});
++
++test('product update: only known columns survive; injection-style keys are dropped; empty patch rejected', () => {
++  const p = parseProductInput({ base_price: 20000, "name = 'x' WHERE 1=1 -- ": 'boom', role: 'admin' }, true);
++  assert.deepEqual(Object.keys(p), ['base_price']);
++  rejects(() => parseProductInput({ "name = 'x' WHERE 1=1 -- ": 1 }, true));
++  rejects(() => parseProductInput({}, true));
++});
++
++test('variant: valid, defaults, and rule violations', () => {
++  assert.deepEqual(parseVariantInput({ sku: 'ANT-AOT-M-IND', size: 'M', color: 'Indigo' }), { sku: 'ANT-AOT-M-IND', size: 'M', color: 'Indigo', stock_quantity: 0 });
++  rejects(() => parseVariantInput({ sku: 'ANT-1', size: 'HUGE', color: 'x' }));
++  rejects(() => parseVariantInput({ sku: 'has space', size: 'M', color: 'x' }));
++  rejects(() => parseVariantInput({ sku: 'ANT-1', size: 'M', color: 'x', stock_quantity: -1 }));
++  rejects(() => parseVariantInput({ sku: 'ANT-1', size: 'M', color: 'x', stock_quantity: 1.5 }));
++});
++
++test('ids and category query', () => {
++  assert.equal(parseId('42'), 42);
++  for (const v of ['0', '-1', 'abc', '1.5', '', undefined, null, '99999999999']) rejects(() => parseId(v));
++  assert.equal(parseCategoryQuery(undefined), undefined);
++  assert.equal(parseCategoryQuery('raw'), 'raw');
++  rejects(() => parseCategoryQuery(['raw']));
++  rejects(() => parseCategoryQuery('x'.repeat(31)));
++});
+diff --git a/backend/tests/webhookSignature.test.ts b/backend/tests/webhookSignature.test.ts
+new file mode 100644
+index 0000000..d7b33f5
+--- /dev/null
++++ b/backend/tests/webhookSignature.test.ts
+@@ -0,0 +1,37 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import crypto from 'crypto';
++import { verifyWebhookSignature } from '../src/utils/webhookSignature';
++
++const SECRET = 'sk_test_unit_test_secret';
++const payload = '{"event":"charge.success","data":{"reference":"ANT-123","amount":4750000}}';
++const sign = (body: string | Buffer, secret = SECRET) => crypto.createHmac('sha512', secret).update(body).digest('hex');
++
++test('accepts a genuine Paystack signature over the raw bytes', () => {
++  assert.equal(verifyWebhookSignature(Buffer.from(payload), sign(payload), SECRET), true);
++});
++
++test('regression: hashing JSON.stringify(Buffer) (the old bug) never validates', () => {
++  const raw = Buffer.from(payload);
++  const oldBehaviour = sign(JSON.stringify(raw));
++  assert.notEqual(oldBehaviour, sign(payload));
++  assert.equal(verifyWebhookSignature(raw, sign(payload), SECRET), true);   // the correct path still works
++});
++
++test('rejects a tampered body, wrong secret, missing / malformed signature', () => {
++  const raw = Buffer.from(payload);
++  assert.equal(verifyWebhookSignature(Buffer.from(payload.replace('4750000', '100')), sign(payload), SECRET), false);
++  assert.equal(verifyWebhookSignature(raw, sign(payload, 'another_secret'), SECRET), false);
++  assert.equal(verifyWebhookSignature(raw, undefined, SECRET), false);
++  assert.equal(verifyWebhookSignature(raw, '', SECRET), false);
++  assert.equal(verifyWebhookSignature(raw, 'not-hex', SECRET), false);
++  assert.equal(verifyWebhookSignature(raw, sign(payload).slice(0, 100), SECRET), false);
++});
++
++test('an empty secret can never validate (otherwise anyone could forge an HMAC with an empty key)', () => {
++  assert.equal(verifyWebhookSignature(Buffer.from(payload), sign(payload, ''), ''), false);
++});
++
++test('a non-Buffer body is refused', () => {
++  assert.equal(verifyWebhookSignature(JSON.parse(payload) as any, sign(payload), SECRET), false);
++});
+diff --git a/database/migrations/002_p1_integrity.sql b/database/migrations/002_p1_integrity.sql
+new file mode 100644
+index 0000000..fe40fbd
+--- /dev/null
++++ b/database/migrations/002_p1_integrity.sql
+@@ -0,0 +1,45 @@
++-- 002_p1_integrity.sql — apply ONCE to an EXISTING database created from the old schema.sql.
++-- Fresh installs don't need this (schema.sql already contains everything below).
++-- Requires MySQL 8.0.16+ for enforced CHECK constraints.
++--
++--   mysql -u <user> -p ant_ecommerce < database/migrations/002_p1_integrity.sql
++--
++-- BACK UP FIRST (mysqldump ant_ecommerce > backup.sql). This script is not re-runnable.
++
++USE ant_ecommerce;
++
++-- 1) Categories ─────────────────────────────────────────────────────────────────────────
++-- Widen the ENUM so old and new values coexist, remap, then narrow to the final list.
++-- ASSUMPTION: corporate → refined, casual → raw. Edit these two UPDATEs if you want a different mapping.
++ALTER TABLE products
++  MODIFY category ENUM('corporate','casual','ankara','boss','baddie','refined','raw','accessories','custom','bags')
++  NOT NULL DEFAULT 'raw';
++UPDATE products SET category = 'refined' WHERE category = 'corporate';
++UPDATE products SET category = 'raw'     WHERE category = 'casual';
++ALTER TABLE products
++  MODIFY category ENUM('boss','baddie','ankara','refined','raw','accessories','custom','bags')
++  NOT NULL DEFAULT 'raw';
++ALTER TABLE products ADD INDEX idx_products_category (category);
++
++-- 2) Stock reservation expiry ───────────────────────────────────────────────────────────
++ALTER TABLE orders
++  ADD COLUMN expires_at DATETIME NULL AFTER shipping_address,
++  ADD INDEX idx_orders_pay_exp (payment_status, order_status, expires_at),
++  ADD INDEX idx_orders_user_created (user_id, created_at);
++-- Give orders that are already holding stock a deadline so the release job can free them:
++UPDATE orders
++   SET expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 MINUTE)
++ WHERE payment_status = 'unpaid' AND order_status = 'pending' AND expires_at IS NULL;
++
++-- 3) Integrity constraints (clean any bad rows first, otherwise the ALTER fails) ─────────
++UPDATE product_variants SET stock_quantity = 0 WHERE stock_quantity IS NULL OR stock_quantity < 0;
++ALTER TABLE product_variants
++  MODIFY stock_quantity INT NOT NULL DEFAULT 0,
++  ADD CONSTRAINT chk_variant_stock CHECK (stock_quantity >= 0);
++
++-- If this fails, you have order_items with quantity <= 0 (possible if the old negative-quantity bug was exploited).
++-- Inspect them:  SELECT * FROM order_items WHERE quantity <= 0;   and review those orders before continuing.
++ALTER TABLE order_items ADD CONSTRAINT chk_item_qty CHECK (quantity > 0);
++
++-- If this fails, some product has base_price <= 0: fix the price first.
++ALTER TABLE products ADD CONSTRAINT chk_product_price CHECK (base_price > 0);
+diff --git a/database/schema.sql b/database/schema.sql
+index 056b898..1c658e6 100644
+--- a/database/schema.sql
++++ b/database/schema.sql
+@@ -1,5 +1,7 @@
+ -- Arek n Tochi (AnT) — Production MySQL Schema
+ -- Run: mysql -u root -p < database/schema.sql
++-- Requires MySQL 8.0.16+ (CHECK constraints are enforced from that version).
++-- Existing database? Don't re-run this file: apply database/migrations/002_p1_integrity.sql instead.
+ 
+ CREATE DATABASE IF NOT EXISTS ant_ecommerce
+   CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+@@ -23,9 +25,11 @@ CREATE TABLE products (
+     description  TEXT,
+     base_price   DECIMAL(10,2) NOT NULL,
+     is_preorder  BOOLEAN DEFAULT FALSE,
+-    category     ENUM('corporate','casual','ankara') NOT NULL DEFAULT 'casual',
++    category     ENUM('boss','baddie','ankara','refined','raw','accessories','custom','bags') NOT NULL DEFAULT 'raw',
+     image_url    VARCHAR(500),
+-    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP
++    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
++    INDEX idx_products_category (category),
++    CONSTRAINT chk_product_price CHECK (base_price > 0)
+ );
+ 
+ CREATE TABLE product_variants (
+@@ -34,8 +38,9 @@ CREATE TABLE product_variants (
+     sku            VARCHAR(50) UNIQUE NOT NULL,
+     size           ENUM('S','M','L','XL','XXL','Custom') NOT NULL,
+     color          VARCHAR(30) NOT NULL,
+-    stock_quantity INT DEFAULT 0,
+-    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
++    stock_quantity INT NOT NULL DEFAULT 0,
++    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
++    CONSTRAINT chk_variant_stock CHECK (stock_quantity >= 0)
+ );
+ 
+ CREATE TABLE orders (
+@@ -46,7 +51,10 @@ CREATE TABLE orders (
+     payment_status    ENUM('unpaid','paid','failed') DEFAULT 'unpaid',
+     payment_reference VARCHAR(100) UNIQUE,
+     shipping_address  TEXT NOT NULL,
++    expires_at        DATETIME NULL,              -- UTC; unpaid orders release their stock after this time
+     created_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
++    INDEX idx_orders_pay_exp (payment_status, order_status, expires_at),
++    INDEX idx_orders_user_created (user_id, created_at),
+     FOREIGN KEY (user_id) REFERENCES users(id)
+ );
+ 
+@@ -57,17 +65,18 @@ CREATE TABLE order_items (
+     quantity          INT NOT NULL,
+     price_at_purchase DECIMAL(10,2) NOT NULL,
+     FOREIGN KEY (order_id)   REFERENCES orders(id) ON DELETE CASCADE,
+-    FOREIGN KEY (variant_id) REFERENCES product_variants(id)
++    FOREIGN KEY (variant_id) REFERENCES product_variants(id),
++    CONSTRAINT chk_item_qty CHECK (quantity > 0)
+ );
+ 
+ -- ── SEED DATA ─────────────────────────────────────────────────────
+ INSERT INTO products (name, slug, description, base_price, category, image_url, is_preorder) VALUES
+   ('Aso-Oke Drop Jacket','aso-oke-drop-jacket','Hand-woven Aso-Oke shell, structured drop-shoulder silhouette. Bespoke-tailored per order. Fully lined.',47500,'ankara','https://images.unsplash.com/photo-1594938298603-c8148c4dae35?w=800',0),
+-  ('Adire Oversize Tee','adire-oversize-tee','Tie-resist Adire indigo on 320gsm heavyweight cotton. Unisex oversized pattern.',18500,'casual','https://images.unsplash.com/photo-1523381210434-271e8be1f52b?w=800',0),
+-  ('Lagos Corporate Set','lagos-corporate-set','Two-piece Ankara-blocked office ensemble. Sharp notched lapels, straight-cut trousers. Pre-order.',65000,'corporate','https://images.unsplash.com/photo-1441984904996-e0b6ba687e04?w=800',1),
++  ('Adire Oversize Tee','adire-oversize-tee','Tie-resist Adire indigo on 320gsm heavyweight cotton. Unisex oversized pattern.',18500,'raw','https://images.unsplash.com/photo-1523381210434-271e8be1f52b?w=800',0),
++  ('Lagos Corporate Set','lagos-corporate-set','Two-piece Ankara-blocked office ensemble. Sharp notched lapels, straight-cut trousers. Pre-order.',65000,'refined','https://images.unsplash.com/photo-1441984904996-e0b6ba687e04?w=800',1),
+   ('Ankara Drift Shorts','ankara-drift-shorts','Wide-leg relaxed shorts with Ankara panel inserts at hem and pocket trim.',22000,'ankara','https://images.unsplash.com/photo-1509631179647-0177331693ae?w=800',0),
+   ('Utility Ankara Vest','utility-ankara-vest','Cargo-silhouette structured vest. Ankara-lined interior, six functional pockets.',28500,'ankara','https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=800',0),
+-  ('Thread Jogger Set','thread-jogger-set','Matching heavyweight cotton jogger set with embroidered AnT mark. Pre-order drop.',38000,'casual','https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?w=800',1);
++  ('Thread Jogger Set','thread-jogger-set','Matching heavyweight cotton jogger set with embroidered AnT mark. Pre-order drop.',38000,'raw','https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?w=800',1);
+ 
+ INSERT INTO product_variants (product_id, sku, size, color, stock_quantity) VALUES
+   (1,'ANT-AOJ-S-BLK','S','Black',3),(1,'ANT-AOJ-M-BLK','M','Black',5),(1,'ANT-AOJ-L-BLK','L','Black',4),
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index b952c1a..5d0280c 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -1,11 +1,15 @@
+ import { BrowserRouter, Routes, Route } from 'react-router-dom';
+-import { Navbar }     from './components/common/Navbar';
+-import { CartDrawer } from './components/shop/CartDrawer';
++import { Navbar }      from './components/common/Navbar';
++import { CartDrawer }  from './components/shop/CartDrawer';
++import { RequireAuth } from './components/common/RequireAuth';
+ import Home              from './pages/Home';
+ import Shop              from './pages/Shop';
+ import ProductDetail     from './pages/ProductDetail';
+ import Checkout          from './pages/Checkout';
+ import OrderConfirmation from './pages/OrderConfirmation';
++import Auth              from './pages/Auth';
++import Orders            from './pages/Orders';
++import NotFound          from './pages/NotFound';
+ 
+ export default function App() {
+   return (
+@@ -16,8 +20,12 @@ export default function App() {
+         <Route path="/"                    element={<Home />} />
+         <Route path="/shop"                element={<Shop />} />
+         <Route path="/product/:slug"       element={<ProductDetail />} />
+-        <Route path="/checkout"            element={<Checkout />} />
+-        <Route path="/order-confirmation"  element={<OrderConfirmation />} />
++        <Route path="/login"               element={<Auth mode="login" />} />
++        <Route path="/register"            element={<Auth mode="register" />} />
++        <Route path="/checkout"            element={<RequireAuth><Checkout /></RequireAuth>} />
++        <Route path="/orders"              element={<RequireAuth><Orders /></RequireAuth>} />
++        <Route path="/order-confirmation"  element={<RequireAuth><OrderConfirmation /></RequireAuth>} />
++        <Route path="*"                    element={<NotFound />} />
+       </Routes>
+     </BrowserRouter>
+   );
+diff --git a/frontend/src/components/common/Footer.tsx b/frontend/src/components/common/Footer.tsx
+index e2996f6..bda91d0 100644
+--- a/frontend/src/components/common/Footer.tsx
++++ b/frontend/src/components/common/Footer.tsx
+@@ -1,4 +1,5 @@
+ import { Link } from 'react-router-dom';
++import { CATEGORIES } from '../../constants/categories';
+ 
+ export function Footer() {
+   const year = new Date().getFullYear();
+@@ -6,7 +7,7 @@ export function Footer() {
+     <footer className="border-t border-white/10 mt-32">
+       <div className="grid grid-cols-2 md:grid-cols-4 border-b border-white/10">
+         {[
+-          { heading: 'Shop', links: [['All Pieces','/shop'],['Boss','/shop?category=boss'],['Baddie','/shop?category=baddie'],['Ankara','/shop?category=ankara'],['Refined','/shop?category=refined'],['Raw','/shop?category=raw'],['Custom','/shop?category=custom'],['Accessories','/shop?category=accessories']] },
++          { heading: 'Shop', links: [['All Pieces','/shop'], ...CATEGORIES.map((c) => [c.label, `/shop?category=${c.id}`])] },
+           { heading: 'Brand', links: [['Our Model','/'],['Pre-Orders','/shop?preorder=true'],['Size Guide','/'],['Care Guide','/']] },
+           { heading: 'Orders', links: [['Track Order','/orders'],['Returns','/'],['Contact','/']] },
+           { heading: 'Connect', links: [['Instagram','https://instagram.com'],['WhatsApp','https://wa.me/'],['Newsletter','/']] },
+diff --git a/frontend/src/components/common/Navbar.tsx b/frontend/src/components/common/Navbar.tsx
+index 8b38a78..c0c6996 100644
+--- a/frontend/src/components/common/Navbar.tsx
++++ b/frontend/src/components/common/Navbar.tsx
+@@ -1,24 +1,31 @@
+ import { useState } from 'react';
+-import { Link, NavLink, useNavigate } from 'react-router-dom';
++import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+ import { motion, AnimatePresence } from 'framer-motion';
+ import { ShoppingBag, X, Menu } from 'lucide-react';
+ import { useCart }  from '../../context/CartContext';
++import { useAuth }  from '../../context/AuthContext';
++import { CATEGORIES } from '../../constants/categories';
+ 
++// Rendered from the shared category list so the nav, footer and shop filters can never disagree again.
+ const LINKS = [
+-  { to: '/shop',          label: 'Shop'     },
+-  { to: '/shop?category=boss',   label: 'Boss'   },
+-  { to: '/shop?category=baddie',   label: 'Baddie'   },
+-  { to: '/shop?category=ankara',   label: 'Ankara'   },
+-  { to: '/shop?category=refined',label: 'Refined'},
+-  { to: '/shop?category=raw',   label: 'Raw'   },
+-  { to: '/shop?category=accessories',   label: 'Accessories'   },
+-  { to: '/shop?category=custom',   label: 'Custom'   },
++  { to: '/shop', label: 'Shop', category: '' },
++  ...CATEGORIES.map((c) => ({ to: `/shop?category=${c.id}`, label: c.label, category: c.id as string })),
+ ];
+ 
+ export function Navbar() {
+   const { totalItems, setIsOpen } = useCart();
++  const { user, logout } = useAuth();
+   const [mobileOpen, setMobileOpen] = useState(false);
+   const navigate = useNavigate();
++  const { pathname } = useLocation();
++  const [searchParams] = useSearchParams();
++
++  // NavLink only compares the path, which made every /shop?… link look active at once.
++  const currentCategory = searchParams.get('category') ?? '';
++  const preorderOnly = searchParams.get('preorder') === 'true';
++  const isActive = (category: string) => pathname === '/shop' && !preorderOnly && currentCategory === category;
++
++  const signOut = () => { logout(); setMobileOpen(false); navigate('/'); };
+ 
+   return (
+     <>
+@@ -29,20 +36,27 @@ export function Navbar() {
+             AnT
+           </Link>
+ 
+-          {/* Desktop nav */}
+-          <nav className="hidden md:flex items-center gap-8">
+-            {LINKS.map(l => (
+-              <NavLink key={l.to} to={l.to}
+-                className={({ isActive }) =>
+-                  `tag transition-colors ${isActive ? 'text-white' : 'hover:text-white/70'}`
+-                }>
++          {/* Desktop nav (hamburger below lg: eight categories don't fit at tablet widths) */}
++          <nav className="hidden lg:flex items-center gap-6" aria-label="Main">
++            {LINKS.map((l) => (
++              <Link key={l.to} to={l.to}
++                aria-current={isActive(l.category) ? 'page' : undefined}
++                className={`tag transition-colors ${isActive(l.category) ? 'text-white' : 'hover:text-white/70'}`}>
+                 {l.label}
+-              </NavLink>
++              </Link>
+             ))}
+           </nav>
+ 
+           {/* Right actions */}
+           <div className="flex items-center gap-4">
++            {user ? (
++              <>
++                <Link to="/orders" className="hidden lg:inline tag hover:text-white transition-colors">Orders</Link>
++                <button onClick={signOut} className="hidden lg:inline tag hover:text-white transition-colors">Sign out</button>
++              </>
++            ) : (
++              <Link to="/login" className="hidden lg:inline tag hover:text-white transition-colors">Sign in</Link>
++            )}
+             <button
+               onClick={() => setIsOpen(true)}
+               className="relative p-1 hover:opacity-70 transition-opacity"
+@@ -56,7 +70,12 @@ export function Navbar() {
+               )}
+             </button>
+             {/* Mobile hamburger */}
+-            <button className="md:hidden p-1" onClick={() => setMobileOpen(v => !v)}>
++            <button
++              className="lg:hidden p-1"
++              onClick={() => setMobileOpen((v) => !v)}
++              aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
++              aria-expanded={mobileOpen}
++            >
+               {mobileOpen ? <X size={18} strokeWidth={1.5} /> : <Menu size={18} strokeWidth={1.5} />}
+             </button>
+           </div>
+@@ -67,12 +86,12 @@ export function Navbar() {
+       <AnimatePresence>
+         {mobileOpen && (
+           <motion.div
+-            className="fixed inset-0 z-20 bg-black pt-[60px] flex flex-col px-6"
++            className="fixed inset-0 z-20 bg-black pt-[60px] flex flex-col px-6 overflow-y-auto"
+             initial={{ opacity: 0, y: -20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
+             transition={{ duration: 0.2 }}
+           >
+-            <nav className="flex flex-col gap-0 mt-6 border-t border-white/10">
+-              {LINKS.map(l => (
++            <nav className="flex flex-col gap-0 mt-6 border-t border-white/10" aria-label="Mobile">
++              {LINKS.map((l) => (
+                 <button key={l.to}
+                   onClick={() => { navigate(l.to); setMobileOpen(false); }}
+                   className="text-left heading-lg py-5 border-b border-white/10 hover:text-white/60 transition-colors"
+@@ -80,6 +99,17 @@ export function Navbar() {
+                   {l.label}
+                 </button>
+               ))}
++              {user ? (
++                <>
++                  <button onClick={() => { navigate('/orders'); setMobileOpen(false); }}
++                    className="text-left heading-lg py-5 border-b border-white/10 hover:text-white/60 transition-colors">Orders</button>
++                  <button onClick={signOut}
++                    className="text-left heading-lg py-5 border-b border-white/10 hover:text-white/60 transition-colors">Sign out</button>
++                </>
++              ) : (
++                <button onClick={() => { navigate('/login'); setMobileOpen(false); }}
++                  className="text-left heading-lg py-5 border-b border-white/10 hover:text-white/60 transition-colors">Sign in</button>
++              )}
+             </nav>
+           </motion.div>
+         )}
+diff --git a/frontend/src/components/common/RequireAuth.tsx b/frontend/src/components/common/RequireAuth.tsx
+new file mode 100644
+index 0000000..db6e533
+--- /dev/null
++++ b/frontend/src/components/common/RequireAuth.tsx
+@@ -0,0 +1,23 @@
++import type { ReactNode } from 'react';
++import { Navigate, useLocation } from 'react-router-dom';
++import { Loader2 } from 'lucide-react';
++import { useAuth } from '../../context/AuthContext';
++
++/** Wrap a route's element to require a signed-in user; sends guests to /login and back again afterwards. */
++export function RequireAuth({ children }: { children: ReactNode }) {
++  const { user, loading } = useAuth();
++  const location = useLocation();
++
++  if (loading) {
++    return (
++      <div className="min-h-screen pt-[60px] flex items-center justify-center" role="status" aria-label="Checking your session">
++        <Loader2 size={22} className="animate-spin text-white/30" />
++      </div>
++    );
++  }
++  if (!user) {
++    const back = encodeURIComponent(location.pathname + location.search);
++    return <Navigate to={`/login?redirect=${back}`} replace />;
++  }
++  return <>{children}</>;
++}
+diff --git a/frontend/src/constants/categories.ts b/frontend/src/constants/categories.ts
+new file mode 100644
+index 0000000..cb86aa9
+--- /dev/null
++++ b/frontend/src/constants/categories.ts
+@@ -0,0 +1,22 @@
++/**
++ * Single source of truth for product categories on the storefront.
++ * Keep in sync with backend/src/constants/categories.ts and the products.category ENUM in database/schema.sql
++ * (backend/tests/categories.sync.test.ts fails if they drift apart).
++ * Navbar, Footer and Shop all render from this list — to add, rename or remove a category, change it here
++ * (and in the two places above).
++ */
++export const CATEGORIES = [
++  { id: 'boss',        label: 'Boss' },
++  { id: 'baddie',      label: 'Baddie' },
++  { id: 'ankara',      label: 'Ankara' },
++  { id: 'refined',     label: 'Refined' },
++  { id: 'raw',         label: 'Raw' },
++  { id: 'accessories', label: 'Accessories' },
++  { id: 'custom',      label: 'Custom' },
++  { id: 'bags',        label: 'Bags' },
++] as const;
++
++export type CategoryId = (typeof CATEGORIES)[number]['id'];
++
++export const categoryLabel = (id: string | null | undefined): string | undefined =>
++  CATEGORIES.find((c) => c.id === id)?.label;
+diff --git a/frontend/src/context/AuthContext.tsx b/frontend/src/context/AuthContext.tsx
+new file mode 100644
+index 0000000..937972e
+--- /dev/null
++++ b/frontend/src/context/AuthContext.tsx
+@@ -0,0 +1,60 @@
++import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
++import { authApi, tokenStore, UNAUTHORIZED_EVENT, type RegisterInput } from '../services/api';
++import type { User } from '../types';
++
++interface AuthCtx {
++  user: User | null;
++  /** true while a saved token is being checked on first load */
++  loading: boolean;
++  login: (email: string, password: string) => Promise<void>;
++  register: (input: RegisterInput) => Promise<void>;
++  logout: () => void;
++}
++
++const AuthContext = createContext<AuthCtx | undefined>(undefined);
++
++export function AuthProvider({ children }: { children: ReactNode }) {
++  const [user, setUser] = useState<User | null>(null);
++  const [loading, setLoading] = useState<boolean>(() => tokenStore.get() !== null);
++
++  // Restore the session from a saved token (and discard it if the server no longer accepts it)
++  useEffect(() => {
++    if (!tokenStore.get()) return;
++    let cancelled = false;
++    authApi.me()
++      .then((r) => { if (!cancelled) setUser(r.user); })
++      .catch(() => { tokenStore.clear(); })
++      .finally(() => { if (!cancelled) setLoading(false); });
++    return () => { cancelled = true; };
++  }, []);
++
++  // The API client fires this when any request comes back 401 with a token attached
++  useEffect(() => {
++    const onUnauthorized = () => setUser(null);
++    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
++    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
++  }, []);
++
++  const login = useCallback(async (email: string, password: string) => {
++    const { token, user: u } = await authApi.login(email, password);
++    tokenStore.set(token);
++    setUser(u);
++  }, []);
++
++  const register = useCallback(async (input: RegisterInput) => {
++    const { token, user: u } = await authApi.register(input);
++    tokenStore.set(token);
++    setUser(u);
++  }, []);
++
++  const logout = useCallback(() => { tokenStore.clear(); setUser(null); }, []);
++
++  const value = useMemo(() => ({ user, loading, login, register, logout }), [user, loading, login, register, logout]);
++  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
++}
++
++export function useAuth(): AuthCtx {
++  const ctx = useContext(AuthContext);
++  if (!ctx) throw new Error('useAuth must be used inside <AuthProvider>');
++  return ctx;
++}
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+index e873970..7f1f8c3 100644
+--- a/frontend/src/main.tsx
++++ b/frontend/src/main.tsx
+@@ -1,13 +1,16 @@
+ import React from 'react';
+ import ReactDOM from 'react-dom/client';
++import { AuthProvider } from './context/AuthContext';
+ import { CartProvider } from './context/CartContext';
+ import App from './App';
+ import './styles/globals.css';
+ 
+ ReactDOM.createRoot(document.getElementById('root')!).render(
+   <React.StrictMode>
+-    <CartProvider>
+-      <App />
+-    </CartProvider>
++    <AuthProvider>
++      <CartProvider>
++        <App />
++      </CartProvider>
++    </AuthProvider>
+   </React.StrictMode>
+ );
+diff --git a/frontend/src/pages/Auth.tsx b/frontend/src/pages/Auth.tsx
+new file mode 100644
+index 0000000..9d30f59
+--- /dev/null
++++ b/frontend/src/pages/Auth.tsx
+@@ -0,0 +1,99 @@
++import { useState, type FormEvent } from 'react';
++import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
++import { Loader2 } from 'lucide-react';
++import { useAuth } from '../context/AuthContext';
++import { safeRedirect } from '../utils/redirect';
++
++const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
++
++export default function Auth({ mode }: { mode: 'login' | 'register' }) {
++  const isRegister = mode === 'register';
++  const { user, loading: checking, login, register } = useAuth();
++  const navigate = useNavigate();
++  const [params] = useSearchParams();
++  const redirect = safeRedirect(params.get('redirect'));
++  const redirectQs = params.get('redirect') ? `?redirect=${encodeURIComponent(redirect)}` : '';
++
++  const [form, setForm] = useState({ first_name: '', last_name: '', email: '', phone_number: '', password: '' });
++  const [error, setError] = useState('');
++  const [busy, setBusy] = useState(false);
++
++  if (!checking && user) return <Navigate to={redirect} replace />;
++
++  const set = (key: keyof typeof form) => (e: { target: { value: string } }) => {
++    setForm((f) => ({ ...f, [key]: e.target.value }));
++    setError('');
++  };
++
++  async function onSubmit(e: FormEvent) {
++    e.preventDefault();
++    if (busy) return;
++    const email = form.email.trim();
++    if (isRegister && (!form.first_name.trim() || !form.last_name.trim())) return setError('Please enter your first and last name.');
++    if (!EMAIL_RE.test(email)) return setError('Enter a valid email address.');
++    if (isRegister && form.password.length < 8) return setError('Password must be at least 8 characters.');
++    if (!isRegister && !form.password) return setError('Enter your password.');
++
++    setBusy(true);
++    try {
++      if (isRegister) {
++        await register({
++          first_name: form.first_name.trim(), last_name: form.last_name.trim(), email,
++          password: form.password, phone_number: form.phone_number.trim() || undefined,
++        });
++      } else {
++        await login(email, form.password);
++      }
++      navigate(redirect, { replace: true });
++    } catch (err) {
++      setError(typeof err === 'string' ? err : 'Something went wrong. Please try again.');
++      setBusy(false);
++    }
++  }
++
++  const field = (id: keyof typeof form, label: string, opts: { type?: string; autoComplete: string; placeholder?: string; inputMode?: 'tel' | 'email' | 'text' }) => (
++    <div>
++      <label htmlFor={id} className="block font-mono text-[10px] tracking-widest uppercase text-white/50 mb-2">{label}</label>
++      <input
++        id={id} name={id} value={form[id]} onChange={set(id)} className="input-ant"
++        type={opts.type ?? 'text'} autoComplete={opts.autoComplete} placeholder={opts.placeholder} inputMode={opts.inputMode}
++      />
++    </div>
++  );
++
++  return (
++    <main className="pt-[60px] min-h-screen">
++      <div className="border-b border-white/10 px-5 md:px-10 py-8">
++        <p className="tag mb-2">{isRegister ? 'Create account' : 'Welcome back'}</p>
++        <h1 className="heading-lg">{isRegister ? 'Join' : 'Sign in'}</h1>
++      </div>
++
++      <form onSubmit={onSubmit} className="max-w-md px-5 md:px-10 py-10 space-y-6" noValidate>
++        {isRegister && (
++          <div className="grid grid-cols-2 gap-6">
++            {field('first_name', 'First name', { autoComplete: 'given-name' })}
++            {field('last_name', 'Last name', { autoComplete: 'family-name' })}
++          </div>
++        )}
++        {field('email', 'Email', { type: 'email', autoComplete: 'email', inputMode: 'email', placeholder: 'you@example.com' })}
++        {isRegister && field('phone_number', 'Phone (optional)', { type: 'tel', autoComplete: 'tel', inputMode: 'tel', placeholder: '08012345678' })}
++        {field('password', 'Password', { type: 'password', autoComplete: isRegister ? 'new-password' : 'current-password', placeholder: isRegister ? 'At least 8 characters' : undefined })}
++
++        {error && (
++          <p role="alert" className="font-mono text-[11px] text-red-400 border border-red-400/20 px-4 py-2">{error}</p>
++        )}
++
++        <button type="submit" disabled={busy} className="btn-solid w-full flex items-center justify-center gap-2 disabled:opacity-50">
++          {busy ? <><Loader2 size={14} className="animate-spin" /> Please wait…</> : isRegister ? 'Create account' : 'Sign in'}
++        </button>
++
++        <p className="font-mono text-[11px] text-white/50">
++          {isRegister ? 'Already have an account? ' : 'New here? '}
++          <Link to={`${isRegister ? '/login' : '/register'}${redirectQs}`} className="text-white underline underline-offset-4">
++            {isRegister ? 'Sign in' : 'Create an account'}
++          </Link>
++        </p>
++      </form>
++    </main>
++  );
++}
+diff --git a/frontend/src/pages/Checkout.tsx b/frontend/src/pages/Checkout.tsx
+index 8c979a0..5f14ce6 100644
+--- a/frontend/src/pages/Checkout.tsx
++++ b/frontend/src/pages/Checkout.tsx
+@@ -1,60 +1,62 @@
+-import { useState, FormEvent } from 'react';
+-import { useNavigate } from 'react-router-dom';
++import { useState, type FormEvent } from 'react';
++import { Navigate } from 'react-router-dom';
+ import { motion }    from 'framer-motion';
+ import { Loader2 }   from 'lucide-react';
+ import { useCart }   from '../context/CartContext';
+ import { orderApi }  from '../services/api';
++import { formatNaira } from '../utils/format';
++import type { ShippingAddress } from '../types';
+ 
+-const fmt = (n: number) =>
+-  new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN', maximumFractionDigits: 0 }).format(n);
+-
+-interface Field { label: string; id: string; type?: string; placeholder?: string; }
++interface Field {
++  label: string; id: keyof ShippingAddress; type?: string; placeholder?: string;
++  autoComplete: string; inputMode?: 'tel' | 'text';
++}
+ const FIELDS: Field[] = [
+-  { label: 'Full Name',      id: 'full_name',   placeholder: 'Ada Obi'                 },
+-  { label: 'Phone Number',   id: 'phone',       type: 'tel', placeholder: '08012345678' },
+-  { label: 'Street Address', id: 'address',     placeholder: '14 Bode Thomas Street'   },
+-  { label: 'City',           id: 'city',        placeholder: 'Lagos'                   },
+-  { label: 'State',          id: 'state',       placeholder: 'Lagos'                   },
++  { label: 'Full Name',      id: 'full_name', placeholder: 'Ada Obi',               autoComplete: 'name' },
++  { label: 'Phone Number',   id: 'phone',     placeholder: '08012345678', type: 'tel', inputMode: 'tel', autoComplete: 'tel' },
++  { label: 'Street Address', id: 'address',   placeholder: '14 Bode Thomas Street', autoComplete: 'street-address' },
++  { label: 'City',           id: 'city',      placeholder: 'Lagos',                 autoComplete: 'address-level2' },
++  { label: 'State',          id: 'state',     placeholder: 'Lagos',                 autoComplete: 'address-level1' },
+ ];
+ 
+ export default function Checkout() {
+-  const { items, totalPrice, clearCart } = useCart();
+-  const navigate = useNavigate();
+-  const [form,     setForm]     = useState<Record<string, string>>({});
+-  const [loading,  setLoading]  = useState(false);
+-  const [error,    setError]    = useState('');
++  const { items, totalPrice } = useCart();
++  const [form,    setForm]    = useState<Partial<ShippingAddress>>({});
++  const [loading, setLoading] = useState(false);
++  const [error,   setError]   = useState('');
+ 
+-  if (!items.length) {
+-    navigate('/shop');
+-    return null;
+-  }
++  // Declarative redirect (calling navigate() while rendering is a side effect React warns about)
++  if (!items.length) return <Navigate to="/shop" replace />;
+ 
+-  function handleChange(id: string, val: string) {
+-    setForm(prev => ({ ...prev, [id]: val }));
++  function handleChange(id: keyof ShippingAddress, val: string) {
++    setForm((prev) => ({ ...prev, [id]: val }));
+     setError('');
+   }
+ 
+   async function handleSubmit(e: FormEvent) {
+     e.preventDefault();
++    if (loading) return;
++
++    const shipping = {} as ShippingAddress;
+     for (const f of FIELDS) {
+-      if (!form[f.id]?.trim()) { setError(`${f.label} is required`); return; }
++      const v = (form[f.id] ?? '').trim();
++      if (!v) { setError(`${f.label} is required`); return; }
++      shipping[f.id] = v;
+     }
+-    const token = localStorage.getItem('ant_token');
+-    if (!token) { navigate('/login?redirect=/checkout'); return; }
+ 
+-    setLoading(true);
++    setLoading(true); setError('');
+     try {
+-      const shipping_address = `${form.full_name}, ${form.phone} — ${form.address}, ${form.city}, ${form.state}`;
++      // The server prices the cart from the database and reserves the stock; we only send ids + quantities.
+       const result = await orderApi.initiate({
+-        shipping_address,
+-        items: items.map(i => ({ variant_id: i.variant.id, quantity: i.quantity })),
++        shipping,
++        items: items.map((i) => ({ variant_id: i.variant.id, quantity: i.quantity })),
+       });
+-      clearCart();
+-      // Redirect to Paystack hosted page
+-      window.location.href = result.authorization_url;
++      if (new URL(result.authorization_url).protocol !== 'https:') throw new Error('bad checkout url');
++      // The cart is cleared on the confirmation page once payment is confirmed (not here), so an abandoned
++      // payment doesn't lose it. Keep `loading` true: we're navigating away and must not double-submit.
++      window.location.assign(result.authorization_url);
+     } catch (err) {
+-      setError(typeof err === 'string' ? err : 'Failed to create order. Please try again.');
+-    } finally {
++      setError(typeof err === 'string' ? err : 'Could not start payment. Please try again.');
+       setLoading(false);
+     }
+   }
+@@ -76,17 +78,21 @@ export default function Checkout() {
+           <div>
+             <p className="tag mb-6">01 — Shipping Details</p>
+             <div className="space-y-6">
+-              {FIELDS.map(f => (
++              {FIELDS.map((f) => (
+                 <div key={f.id}>
+-                  <label className="block font-mono text-[10px] tracking-widest uppercase text-white/40 mb-2">
++                  <label htmlFor={f.id} className="block font-mono text-[10px] tracking-widest uppercase text-white/50 mb-2">
+                     {f.label}
+                   </label>
+                   <input
++                    id={f.id} name={f.id}
+                     type={f.type ?? 'text'}
++                    inputMode={f.inputMode}
++                    autoComplete={f.autoComplete}
+                     placeholder={f.placeholder}
+                     value={form[f.id] ?? ''}
+-                    onChange={e => handleChange(f.id, e.target.value)}
++                    onChange={(e) => handleChange(f.id, e.target.value)}
+                     className="input-ant"
++                    required
+                   />
+                 </div>
+               ))}
+@@ -94,14 +100,14 @@ export default function Checkout() {
+           </div>
+ 
+           {error && (
+-            <p className="font-mono text-[11px] text-red-400 border border-red-400/20 px-4 py-2">
++            <p role="alert" className="font-mono text-[11px] text-red-400 border border-red-400/20 px-4 py-2">
+               {error}
+             </p>
+           )}
+ 
+           <div>
+             <p className="tag mb-4">02 — Payment</p>
+-            <div className="border border-white/10 p-4 font-mono text-xs text-white/40 space-y-1">
++            <div className="border border-white/10 p-4 font-mono text-xs text-white/50 space-y-1">
+               <p>Secure payment via Paystack</p>
+               <p>Accepts cards, bank transfer, USSD</p>
+             </div>
+@@ -112,7 +118,7 @@ export default function Checkout() {
+             disabled={loading}
+             className="btn-solid w-full flex items-center justify-center gap-2 disabled:opacity-50"
+           >
+-            {loading ? <><Loader2 size={14} className="animate-spin" /> Processing…</> : `Pay ${fmt(totalPrice)}`}
++            {loading ? <><Loader2 size={14} className="animate-spin" /> Processing…</> : `Pay ${formatNaira(totalPrice)}`}
+           </button>
+         </motion.form>
+ 
+@@ -120,7 +126,7 @@ export default function Checkout() {
+         <aside className="px-6 md:px-10 py-10">
+           <p className="tag mb-6">Order Summary</p>
+           <div className="space-y-0 divide-y divide-white/10 border-t border-white/10">
+-            {items.map(item => (
++            {items.map((item) => (
+               <div key={item.variant.id} className="flex gap-4 py-4">
+                 <div className="w-12 h-16 bg-zinc-900 shrink-0 overflow-hidden">
+                   {item.product.image_url && (
+@@ -129,18 +135,19 @@ export default function Checkout() {
+                 </div>
+                 <div className="flex-1 min-w-0">
+                   <p className="text-xs font-semibold truncate">{item.product.name}</p>
+-                  <p className="font-mono text-[10px] text-white/40 mt-0.5">{item.variant.size} / {item.variant.color}</p>
+-                  <p className="font-mono text-[10px] text-white/40">Qty: {item.quantity}</p>
++                  <p className="font-mono text-[10px] text-white/50 mt-0.5">{item.variant.size} / {item.variant.color}</p>
++                  <p className="font-mono text-[10px] text-white/50">Qty: {item.quantity}</p>
+                 </div>
+-                <p className="font-mono text-xs font-bold shrink-0">{fmt(item.product.base_price * item.quantity)}</p>
++                <p className="font-mono text-xs font-bold shrink-0">{formatNaira(item.product.base_price * item.quantity)}</p>
+               </div>
+             ))}
+           </div>
+           <div className="border-t border-white/20 pt-4 mt-2 flex justify-between">
+             <span className="font-mono text-xs text-white/50 tracking-widest uppercase">Total</span>
+-            <span className="font-mono text-sm font-bold">{fmt(totalPrice)}</span>
++            <span className="font-mono text-sm font-bold">{formatNaira(totalPrice)}</span>
+           </div>
+-          <p className="font-mono text-[10px] text-white/25 mt-4 leading-relaxed">
++          <p className="font-mono text-[10px] text-white/40 mt-4 leading-relaxed">
++            The final total is calculated by our server at payment, from current prices.
+             Pre-order items ship within 3–4 weeks of production completion. In-stock items ship in 5–7 business days within Nigeria.
+           </p>
+         </aside>
+diff --git a/frontend/src/pages/NotFound.tsx b/frontend/src/pages/NotFound.tsx
+new file mode 100644
+index 0000000..8781053
+--- /dev/null
++++ b/frontend/src/pages/NotFound.tsx
+@@ -0,0 +1,11 @@
++import { Link } from 'react-router-dom';
++
++export default function NotFound() {
++  return (
++    <main className="min-h-screen pt-[60px] flex flex-col items-center justify-center gap-6 px-6 text-center">
++      <p className="tag">404</p>
++      <h1 className="heading-lg">Page not found</h1>
++      <Link to="/shop" className="btn-ghost">Back to the shop</Link>
++    </main>
++  );
++}
+diff --git a/frontend/src/pages/OrderConfirmation.tsx b/frontend/src/pages/OrderConfirmation.tsx
+index 27ba02c..b67e56b 100644
+--- a/frontend/src/pages/OrderConfirmation.tsx
++++ b/frontend/src/pages/OrderConfirmation.tsx
+@@ -3,37 +3,56 @@ import { Link, useSearchParams } from 'react-router-dom';
+ import { motion } from 'framer-motion';
+ import { CheckCircle, Loader2, XCircle } from 'lucide-react';
+ import { orderApi } from '../services/api';
++import { useCart } from '../context/CartContext';
++import { formatNaira } from '../utils/format';
+ import type { Order } from '../types';
+ 
+-const fmt = (n: number) =>
+-  new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN', maximumFractionDigits: 0 }).format(n);
++const POLL_MS = 2500;
++const MAX_POLLS = 12;          // ≈ 30 s of waiting for the bank / Paystack to confirm
++const MAX_ERRORS = 3;
++const WHATSAPP = import.meta.env.VITE_WHATSAPP as string | undefined;   // no placeholder number: hide the button if unset
+ 
+ export default function OrderConfirmation() {
+   const [params]  = useSearchParams();
+-  const reference = params.get('ref') ?? params.get('reference') ?? '';
++  const reference = params.get('ref') ?? params.get('reference') ?? params.get('trxref') ?? '';
++  const { clearCart } = useCart();
+ 
+   const [order,   setOrder]   = useState<Order | null>(null);
+   const [loading, setLoading] = useState(true);
+   const [error,   setError]   = useState('');
++  const [gaveUp,  setGaveUp]  = useState(false);
+ 
+   useEffect(() => {
+     if (!reference) { setError('No order reference found.'); setLoading(false); return; }
+-    // Poll a couple times for webhook to process
+-    let attempts = 0;
+-    const poll = async () => {
++    let stopped = false;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    let polls = 0;
++    let errors = 0;
++
++    const tick = async () => {
+       try {
+-        const o = await orderApi.verify(reference);
+-        setOrder(o);
++        const o = await orderApi.verify(reference);   // the server reconciles with Paystack when the order is still unpaid
++        if (stopped) return;
++        setOrder(o); setLoading(false); setError('');
++        if (o.payment_status === 'unpaid') {
++          if (++polls >= MAX_POLLS) setGaveUp(true);
++          else timer = setTimeout(tick, POLL_MS);     // keep polling until it flips to paid (the old code stopped after one success)
++        }
+       } catch (err) {
+-        if (++attempts < 3) setTimeout(poll, 2000);
+-        else setError(typeof err === 'string' ? err : 'Could not verify order.');
+-      } finally { setLoading(false); }
++        if (stopped) return;
++        if (++errors < MAX_ERRORS) timer = setTimeout(tick, 2000);
++        else { setError(typeof err === 'string' ? err : 'Could not verify your order.'); setLoading(false); }
++      }
+     };
+-    poll();
++    void tick();
++    return () => { stopped = true; if (timer) clearTimeout(timer); };
+   }, [reference]);
+ 
++  // Empty the cart only once the payment is actually confirmed
++  useEffect(() => { if (order?.payment_status === 'paid') clearCart(); }, [order?.payment_status, clearCart]);
++
+   if (loading) return (
+-    <div className="min-h-screen pt-[60px] flex items-center justify-center">
++    <div className="min-h-screen pt-[60px] flex items-center justify-center" role="status" aria-label="Checking your payment">
+       <Loader2 size={24} className="animate-spin text-white/30" />
+     </div>
+   );
+@@ -41,12 +60,13 @@ export default function OrderConfirmation() {
+   if (error || !order) return (
+     <div className="min-h-screen pt-[60px] flex flex-col items-center justify-center gap-6 px-6 text-center">
+       <XCircle size={40} strokeWidth={1} className="text-red-400" />
+-      <p className="font-mono text-xs text-white/40 tracking-widest uppercase">{error || 'Order not found'}</p>
+-      <Link to="/shop" className="btn-ghost">Return to Shop</Link>
++      <p className="font-mono text-xs text-white/50 tracking-widest uppercase">{error || 'Order not found'}</p>
++      <Link to="/orders" className="btn-ghost">View my orders</Link>
+     </div>
+   );
+ 
+-  const isPaid = order.payment_status === 'paid';
++  const isPaid   = order.payment_status === 'paid';
++  const isFailed = order.payment_status === 'failed';
+ 
+   return (
+     <main className="min-h-screen pt-[60px]">
+@@ -59,12 +79,14 @@ export default function OrderConfirmation() {
+         <div className="mb-10 flex flex-col items-start gap-4">
+           {isPaid
+             ? <CheckCircle size={36} strokeWidth={1.2} className="text-white" />
+-            : <Loader2 size={36} strokeWidth={1.2} className="text-white/40 animate-spin" />
++            : isFailed
++            ? <XCircle size={36} strokeWidth={1.2} className="text-red-400" />
++            : <Loader2 size={36} strokeWidth={1.2} className={`text-white/40 ${gaveUp ? '' : 'animate-spin'}`} />
+           }
+           <div>
+-            <p className="tag mb-2">{isPaid ? 'Payment Confirmed' : 'Payment Processing'}</p>
++            <p className="tag mb-2">{isPaid ? 'Payment Confirmed' : isFailed ? 'Payment Not Completed' : 'Payment Processing'}</p>
+             <h1 className="heading-xl">
+-              {isPaid ? 'Order\nConfirmed.' : 'Hold\nTight.'}
++              {isPaid ? <>Order<br />Confirmed.</> : isFailed ? <>Not<br />Completed.</> : <>Hold<br />Tight.</>}
+             </h1>
+           </div>
+         </div>
+@@ -72,20 +94,20 @@ export default function OrderConfirmation() {
+         {/* Order summary */}
+         <div className="border border-white/10 divide-y divide-white/10 mb-8">
+           <div className="p-5 flex justify-between">
+-            <span className="font-mono text-[10px] text-white/40 tracking-widest uppercase">Order Ref</span>
++            <span className="font-mono text-[10px] text-white/50 tracking-widest uppercase">Order Ref</span>
+             <span className="font-mono text-xs">{order.payment_reference}</span>
+           </div>
+           <div className="p-5 flex justify-between">
+-            <span className="font-mono text-[10px] text-white/40 tracking-widest uppercase">Status</span>
+-            <span className={`font-mono text-xs uppercase tracking-wider ${isPaid ? 'text-white' : 'text-white/40'}`}>
++            <span className="font-mono text-[10px] text-white/50 tracking-widest uppercase">Status</span>
++            <span className={`font-mono text-xs uppercase tracking-wider ${isPaid ? 'text-white' : 'text-white/50'}`}>
+               {order.order_status}
+             </span>
+           </div>
+           <div className="p-5 flex justify-between">
+-            <span className="font-mono text-[10px] text-white/40 tracking-widest uppercase">Total Paid</span>
+-            <span className="font-mono text-sm font-bold">{fmt(order.total_amount)}</span>
++            <span className="font-mono text-[10px] text-white/50 tracking-widest uppercase">{isPaid ? 'Total Paid' : 'Order Total'}</span>
++            <span className="font-mono text-sm font-bold">{formatNaira(order.total_amount)}</span>
+           </div>
+-          {order.items?.map(item => (
++          {order.items?.map((item) => (
+             <div key={item.id} className="p-5 flex justify-between text-white/60">
+               <span className="font-mono text-xs">{item.product_name} — {item.size} / {item.color}</span>
+               <span className="font-mono text-xs">×{item.quantity}</span>
+@@ -93,22 +115,29 @@ export default function OrderConfirmation() {
+           ))}
+         </div>
+ 
+-        <p className="font-mono text-[11px] text-white/30 leading-relaxed mb-8 border-l-2 border-white/20 pl-4">
++        <p className="font-mono text-[11px] text-white/50 leading-relaxed mb-8 border-l-2 border-white/20 pl-4">
+           {isPaid
+-            ? 'Your order is now in the production queue. In-stock items ship within 5–7 days. Pre-order items within 3–4 weeks. You\'ll receive an email confirmation shortly.'
+-            : 'We\'re awaiting payment confirmation from your bank. This usually takes a few minutes. Do not close this page.'
+-          }
++            ? 'Your order is now in the production queue. In-stock items ship within 5–7 days; pre-order items within 3–4 weeks. Keep your order reference — you can follow this order any time under Orders.'
++            : isFailed
++            ? 'This order was cancelled and the items were released. If you were charged, contact us with your order reference and we will sort it out.'
++            : gaveUp
++            ? 'Your bank has not confirmed the payment yet. If you were debited, your order will update automatically — check Orders again in a few minutes, or contact us with your reference.'
++            : 'We\u2019re waiting for payment confirmation. This usually takes under a minute. You can leave this page open.'}
+         </p>
+ 
+         <div className="flex gap-3">
+-          <Link to="/shop" className="btn-ghost flex-1 text-center">Continue Shopping</Link>
+-          <a
+-            href={`https://wa.me/${import.meta.env.VITE_WHATSAPP ?? '2348000000000'}?text=${encodeURIComponent('Hi, I\'d like to track my order: ' + order.payment_reference)}`}
+-            target="_blank" rel="noreferrer"
+-            className="btn-solid flex-1 text-center"
+-          >
+-            Track via WhatsApp
+-          </a>
++          <Link to="/orders" className="btn-ghost flex-1 text-center">My Orders</Link>
++          {WHATSAPP ? (
++            <a
++              href={`https://wa.me/${WHATSAPP}?text=${encodeURIComponent('Hi, I\u2019d like to check on my order: ' + order.payment_reference)}`}
++              target="_blank" rel="noreferrer"
++              className="btn-solid flex-1 text-center"
++            >
++              Ask on WhatsApp
++            </a>
++          ) : (
++            <Link to="/shop" className="btn-solid flex-1 text-center">Continue Shopping</Link>
++          )}
+         </div>
+       </motion.div>
+     </main>
+diff --git a/frontend/src/pages/Orders.tsx b/frontend/src/pages/Orders.tsx
+new file mode 100644
+index 0000000..e7153a1
+--- /dev/null
++++ b/frontend/src/pages/Orders.tsx
+@@ -0,0 +1,85 @@
++import { useEffect, useState } from 'react';
++import { Link } from 'react-router-dom';
++import { orderApi } from '../services/api';
++import { formatNaira } from '../utils/format';
++import type { Order } from '../types';
++
++function statusLabel(o: Order): { text: string; tone: string } {
++  if (o.payment_status === 'paid' && o.order_status === 'cancelled') return { text: 'Paid — needs attention', tone: 'text-amber-400' };
++  if (o.payment_status === 'paid') return { text: o.order_status, tone: 'text-white' };
++  if (o.payment_status === 'failed' || o.order_status === 'cancelled') return { text: 'Cancelled', tone: 'text-white/50' };
++  return { text: 'Awaiting payment', tone: 'text-white/50' };
++}
++
++export default function Orders() {
++  const [orders, setOrders] = useState<Order[] | null>(null);
++  const [error, setError] = useState('');
++  const [attempt, setAttempt] = useState(0);
++
++  useEffect(() => {
++    let cancelled = false;
++    setOrders(null); setError('');
++    orderApi.myOrders()
++      .then((o) => { if (!cancelled) setOrders(o); })
++      .catch((e) => { if (!cancelled) setError(typeof e === 'string' ? e : 'Could not load your orders.'); });
++    return () => { cancelled = true; };
++  }, [attempt]);
++
++  return (
++    <main className="pt-[60px] min-h-screen">
++      <div className="border-b border-white/10 px-5 md:px-10 py-8">
++        <p className="tag mb-2">Account</p>
++        <h1 className="heading-lg">Your orders</h1>
++      </div>
++
++      <div className="max-w-3xl px-5 md:px-10 py-10">
++        {error ? (
++          <div className="space-y-4">
++            <p role="alert" className="font-mono text-[11px] text-red-400 border border-red-400/20 px-4 py-2">{error}</p>
++            <button className="btn-ghost" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
++          </div>
++        ) : orders === null ? (
++          <div className="space-y-px" aria-busy="true">
++            {[0, 1, 2].map((i) => <div key={i} className="h-24 bg-zinc-950 animate-pulse border border-white/10" />)}
++          </div>
++        ) : orders.length === 0 ? (
++          <div className="space-y-4">
++            <p className="font-mono text-xs tracking-widest uppercase text-white/50">No orders yet</p>
++            <Link to="/shop" className="btn-ghost inline-block">Browse the shop</Link>
++          </div>
++        ) : (
++          <ul className="divide-y divide-white/10 border border-white/10">
++            {orders.map((o) => {
++              const s = statusLabel(o);
++              return (
++                <li key={o.id} className="p-5 space-y-3">
++                  <div className="flex flex-wrap items-baseline justify-between gap-2">
++                    <span className="font-mono text-xs">{o.payment_reference}</span>
++                    <span className={`font-mono text-[11px] uppercase tracking-wider ${s.tone}`}>{s.text}</span>
++                  </div>
++                  <ul className="space-y-1">
++                    {o.items?.map((it) => (
++                      <li key={it.id} className="flex justify-between font-mono text-[11px] text-white/60">
++                        <span>{it.product_name} — {it.size} / {it.color}</span>
++                        <span>×{it.quantity}</span>
++                      </li>
++                    ))}
++                  </ul>
++                  <div className="flex justify-between items-center pt-1">
++                    <span className="font-mono text-[10px] text-white/50">{new Date(o.created_at).toLocaleDateString('en-NG', { day: 'numeric', month: 'short', year: 'numeric' })}</span>
++                    <span className="font-mono text-sm font-bold">{formatNaira(o.total_amount)}</span>
++                  </div>
++                  {o.payment_status === 'unpaid' && o.order_status === 'pending' && (
++                    <Link to={`/order-confirmation?ref=${encodeURIComponent(o.payment_reference ?? '')}`} className="font-mono text-[11px] underline underline-offset-4 text-white/70 hover:text-white">
++                      Check payment status
++                    </Link>
++                  )}
++                </li>
++              );
++            })}
++          </ul>
++        )}
++      </div>
++    </main>
++  );
++}
+diff --git a/frontend/src/pages/Shop.tsx b/frontend/src/pages/Shop.tsx
+index 4444950..a634346 100644
+--- a/frontend/src/pages/Shop.tsx
++++ b/frontend/src/pages/Shop.tsx
+@@ -3,64 +3,63 @@ import { useSearchParams } from 'react-router-dom';
+ import { productApi }  from '../services/api';
+ import { ProductCard } from '../components/shop/ProductCard';
+ import { Footer }      from '../components/common/Footer';
++import { CATEGORIES, categoryLabel } from '../constants/categories';
+ import type { Product } from '../types';
+ 
+-const CATS = [
+-  { id: '',          label: 'All'       },
+-  { id: 'ankara',    label: 'Ankara'    },
+-  { id: 'corporate', label: 'Corporate' },
+-  { id: 'casual',    label: 'Casual'    },
+-];
++const CATS: { id: string; label: string }[] = [{ id: '', label: 'All' }, ...CATEGORIES];
+ 
+ export default function Shop() {
+   const [searchParams, setSearchParams] = useSearchParams();
+   const activeCategory = searchParams.get('category') ?? '';
++  const preorderOnly = searchParams.get('preorder') === 'true';
+ 
+   const [products, setProducts] = useState<Product[]>([]);
+   const [loading,  setLoading]  = useState(true);
++  const [error,    setError]    = useState('');
++  const [attempt,  setAttempt]  = useState(0);
+ 
+   useEffect(() => {
+-    setLoading(true);
++    let cancelled = false;                       // ignore responses that arrive after the filter changed
++    setLoading(true); setError('');
+     productApi.list(activeCategory || undefined)
+-      .then(setProducts)
+-      .finally(() => setLoading(false));
+-  }, [activeCategory]);
++      .then((data) => { if (!cancelled) setProducts(data); })
++      .catch((e) => { if (!cancelled) { setProducts([]); setError(typeof e === 'string' ? e : 'Could not load the catalogue.'); } })
++      .finally(() => { if (!cancelled) setLoading(false); });
++    return () => { cancelled = true; };
++  }, [activeCategory, attempt]);
+ 
+-  const displayed = searchParams.get('preorder') === 'true'
+-    ? products.filter(p => p.is_preorder)
+-    : products;
++  const displayed = preorderOnly ? products.filter((p) => p.is_preorder) : products;
++  const heading = preorderOnly ? 'Pre-Order' : activeCategory ? (categoryLabel(activeCategory) ?? activeCategory) : 'All Pieces';
+ 
+   return (
+     <main className="pt-[60px]">
+       {/* Page header */}
+       <div className="border-b border-white/10 px-5 md:px-10 pt-12 pb-6">
+         <p className="tag mb-3">Catalogue</p>
+-        <h1 className="heading-xl">
+-          {activeCategory ? CATS.find(c => c.id === activeCategory)?.label : 'All Pieces'}
+-        </h1>
++        <h1 className="heading-xl">{heading}</h1>
+       </div>
+ 
+       {/* Category filters */}
+       <div className="flex border-b border-white/10 overflow-x-auto no-scrollbar">
+-        {CATS.map(cat => (
++        {CATS.map((cat) => (
+           <button
+             key={cat.id}
+             onClick={() => {
+               const p = new URLSearchParams(searchParams);
+-              cat.id ? p.set('category', cat.id) : p.delete('category');
++              if (cat.id) p.set('category', cat.id); else p.delete('category');
+               p.delete('preorder');
+               setSearchParams(p);
+             }}
+             className={`shrink-0 font-mono text-[11px] tracking-widest uppercase px-6 py-4 border-r border-white/10 transition-colors
+-              ${activeCategory === cat.id ? 'bg-white text-black' : 'text-white/40 hover:text-white'}`}
++              ${activeCategory === cat.id && !preorderOnly ? 'bg-white text-black' : 'text-white/40 hover:text-white'}`}
+           >
+             {cat.label}
+           </button>
+         ))}
+         <button
+-          onClick={() => { const p = new URLSearchParams(); p.set('preorder','true'); setSearchParams(p); }}
++          onClick={() => { const p = new URLSearchParams(); p.set('preorder', 'true'); setSearchParams(p); }}
+           className={`shrink-0 font-mono text-[11px] tracking-widest uppercase px-6 py-4 transition-colors
+-            ${searchParams.get('preorder') === 'true' ? 'bg-white text-black' : 'text-white/40 hover:text-white'}`}
++            ${preorderOnly ? 'bg-white text-black' : 'text-white/40 hover:text-white'}`}
+         >
+           Pre-Order
+         </button>
+@@ -72,11 +71,16 @@ export default function Shop() {
+ 
+       {/* Grid */}
+       {loading ? (
+-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 border-t border-white/10">
++        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 border-t border-white/10" aria-busy="true">
+           {Array.from({ length: 8 }).map((_, i) => (
+             <div key={i} className="aspect-product bg-zinc-950 animate-pulse border-r border-b border-white/10" />
+           ))}
+         </div>
++      ) : error ? (
++        <div className="flex flex-col items-center justify-center py-32 gap-4 px-6 text-center">
++          <p role="alert" className="font-mono text-xs tracking-widest uppercase text-red-400">{error}</p>
++          <button className="btn-ghost" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
++        </div>
+       ) : displayed.length === 0 ? (
+         <div className="flex flex-col items-center justify-center py-32 gap-4">
+           <p className="font-mono text-xs tracking-widest uppercase text-white/25">No pieces found</p>
+diff --git a/frontend/src/services/api.ts b/frontend/src/services/api.ts
+index 02a58be..d9da31b 100644
+--- a/frontend/src/services/api.ts
++++ b/frontend/src/services/api.ts
+@@ -1,44 +1,69 @@
+ import axios from 'axios';
+-import type { ApiResponse, AuthResponse, Product, Order, User } from '../types';
++import type { ApiResponse, AuthResponse, Product, Order, User, ShippingAddress } from '../types';
+ 
+ const BASE = import.meta.env.VITE_API_URL ?? 'http://localhost:4000/api';
++if (import.meta.env.PROD && !import.meta.env.VITE_API_URL) {
++  // A production build without VITE_API_URL would silently talk to localhost.
++  console.error('VITE_API_URL is not set: this build will try to reach http://localhost:4000/api');
++}
++
++// ── Session token ─────────────────────────────────────────────────
++// NOTE: localStorage is readable by any script on the page. Moving to an HttpOnly cookie is the next step
++// (see the security review, finding S12).
++const TOKEN_KEY = 'ant_token';
++export const tokenStore = {
++  get:   () => localStorage.getItem(TOKEN_KEY),
++  set:   (t: string) => localStorage.setItem(TOKEN_KEY, t),
++  clear: () => localStorage.removeItem(TOKEN_KEY),
++};
++/** Fired when the server says our saved token is no longer valid, so the UI can sign the user out. */
++export const UNAUTHORIZED_EVENT = 'ant:unauthorized';
+ 
+ const client = axios.create({ baseURL: BASE, headers: { 'Content-Type': 'application/json' } });
+ 
+ client.interceptors.request.use((config) => {
+-  const token = localStorage.getItem('ant_token');
++  const token = tokenStore.get();
+   if (token) config.headers.Authorization = `Bearer ${token}`;
+   return config;
+ });
+ 
+ client.interceptors.response.use(
+   (r) => r,
+-  (err) => Promise.reject(err.response?.data?.message ?? 'Network error')
++  (err) => {
++    // Only treat a 401 as "session expired" if we actually had a token (a wrong password is also a 401).
++    if (err.response?.status === 401 && tokenStore.get()) {
++      tokenStore.clear();
++      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
++    }
++    return Promise.reject(err.response?.data?.message ?? 'Network error');
++  },
+ );
+ 
+ // ── Auth ──────────────────────────────────────────────────────────
++export interface RegisterInput {
++  first_name: string; last_name: string; email: string; password: string; phone_number?: string;
++}
+ export const authApi = {
+-  register: (d: { first_name:string; last_name:string; email:string; password:string; phone_number?:string }) =>
+-    client.post<AuthResponse>('/auth/register', d).then(r => r.data),
+-  login: (email: string, password: string) =>
+-    client.post<AuthResponse>('/auth/login', { email, password }).then(r => r.data),
+-  me: () => client.get<{ user: User }>('/auth/me').then(r => r.data),
++  register: (d: RegisterInput) => client.post<AuthResponse>('/auth/register', d).then((r) => r.data),
++  login:    (email: string, password: string) => client.post<AuthResponse>('/auth/login', { email, password }).then((r) => r.data),
++  me:       () => client.get<{ user: User }>('/auth/me').then((r) => r.data),
+ };
+ 
+ // ── Products ──────────────────────────────────────────────────────
+ export const productApi = {
+   list: (category?: string) =>
+-    client.get<ApiResponse<Product[]>>('/products', { params: category ? { category } : {} }).then(r => r.data.data ?? []),
++    client.get<ApiResponse<Product[]>>('/products', { params: category ? { category } : {} }).then((r) => r.data.data ?? []),
+   getBySlug: (slug: string) =>
+-    client.get<ApiResponse<Product>>(`/products/${slug}`).then(r => r.data.data!),
++    client.get<ApiResponse<Product>>(`/products/${encodeURIComponent(slug)}`).then((r) => r.data.data!),
+ };
+ 
+ // ── Orders ────────────────────────────────────────────────────────
+ export const orderApi = {
+-  initiate: (d: { shipping_address: string; items: { variant_id: number; quantity: number }[] }) =>
+-    client.post<{ success:boolean; data: { order_id:number; reference:string; total_amount:number; authorization_url:string }}>('/orders/initiate', d).then(r => r.data.data!),
+-  myOrders: () =>
+-    client.get<ApiResponse<Order[]>>('/orders').then(r => r.data.data ?? []),
+-  verify: (reference: string) =>
+-    client.get<ApiResponse<Order>>(`/orders/verify/${reference}`).then(r => r.data.data!),
++  initiate: (d: { shipping: ShippingAddress; items: { variant_id: number; quantity: number }[] }) =>
++    client
++      .post<{ success: boolean; data: { order_id: number; reference: string; total_amount: number; authorization_url: string } }>('/orders/initiate', d)
++      .then((r) => r.data.data!),
++  myOrders: () => client.get<ApiResponse<Order[]>>('/orders').then((r) => r.data.data ?? []),
++  verify:   (reference: string) =>
++    client.get<ApiResponse<Order>>(`/orders/verify/${encodeURIComponent(reference)}`).then((r) => r.data.data!),
+ };
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index 52476ea..40f93c2 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -1,3 +1,5 @@
++import type { CategoryId } from '../constants/categories';
++
+ export interface User {
+   id: number; first_name: string; last_name: string;
+   email: string; phone_number?: string; role: 'customer'|'admin'; created_at: string;
+@@ -9,7 +11,7 @@ export interface ProductVariant {
+ export interface Product {
+   id: number; name: string; slug: string; description: string;
+   base_price: number; is_preorder: boolean;
+-  category: 'refined'|'raw'|'ankara';
++  category: CategoryId;
+   image_url?: string; created_at: string; variants: ProductVariant[];
+ }
+ export interface CartItem { product: Product; variant: ProductVariant; quantity: number; }
+@@ -25,7 +27,7 @@ export interface Order {
+   order_status: 'pending'|'processing'|'shipped'|'delivered'|'cancelled';
+   payment_status: 'unpaid'|'paid'|'failed';
+   payment_reference?: string; shipping_address: string;
+-  created_at: string; items?: OrderItem[];
++  expires_at?: string | null; created_at: string; items?: OrderItem[];
+ }
+ export interface ApiResponse<T> { success: boolean; data?: T; message?: string; error?: string; }
+ export interface AuthResponse { token: string; user: User; }
+diff --git a/frontend/src/utils/format.ts b/frontend/src/utils/format.ts
+new file mode 100644
+index 0000000..dbbfff8
+--- /dev/null
++++ b/frontend/src/utils/format.ts
+@@ -0,0 +1,3 @@
++/** ₦ formatting shared by the storefront. Accepts numbers or numeric strings (MySQL DECIMAL can arrive as text). */
++export const formatNaira = (n: number | string): string =>
++  new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN', maximumFractionDigits: 0 }).format(Number(n));
+diff --git a/frontend/src/utils/redirect.ts b/frontend/src/utils/redirect.ts
+new file mode 100644
+index 0000000..186d3c2
+--- /dev/null
++++ b/frontend/src/utils/redirect.ts
+@@ -0,0 +1,7 @@
++/**
++ * Post-login redirect target taken from ?redirect=… — only same-site relative paths are allowed.
++ * Blocks open redirects such as //evil.com, https://evil.com, /\evil.com and javascript: URLs.
++ */
++export function safeRedirect(value: string | null | undefined): string {
++  return value && /^\/(?!\/)[^\\]*$/.test(value) && !/[\u0000-\u001F]/.test(value) ? value : '/';
++}

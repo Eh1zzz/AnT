@@ -3,64 +3,63 @@ import { useSearchParams } from 'react-router-dom';
 import { productApi }  from '../services/api';
 import { ProductCard } from '../components/shop/ProductCard';
 import { Footer }      from '../components/common/Footer';
+import { CATEGORIES, categoryLabel } from '../constants/categories';
 import type { Product } from '../types';
 
-const CATS = [
-  { id: '',          label: 'All'       },
-  { id: 'ankara',    label: 'Ankara'    },
-  { id: 'corporate', label: 'Corporate' },
-  { id: 'casual',    label: 'Casual'    },
-];
+const CATS: { id: string; label: string }[] = [{ id: '', label: 'All' }, ...CATEGORIES];
 
 export default function Shop() {
   const [searchParams, setSearchParams] = useSearchParams();
   const activeCategory = searchParams.get('category') ?? '';
+  const preorderOnly = searchParams.get('preorder') === 'true';
 
   const [products, setProducts] = useState<Product[]>([]);
   const [loading,  setLoading]  = useState(true);
+  const [error,    setError]    = useState('');
+  const [attempt,  setAttempt]  = useState(0);
 
   useEffect(() => {
-    setLoading(true);
+    let cancelled = false;                       // ignore responses that arrive after the filter changed
+    setLoading(true); setError('');
     productApi.list(activeCategory || undefined)
-      .then(setProducts)
-      .finally(() => setLoading(false));
-  }, [activeCategory]);
+      .then((data) => { if (!cancelled) setProducts(data); })
+      .catch((e) => { if (!cancelled) { setProducts([]); setError(typeof e === 'string' ? e : 'Could not load the catalogue.'); } })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [activeCategory, attempt]);
 
-  const displayed = searchParams.get('preorder') === 'true'
-    ? products.filter(p => p.is_preorder)
-    : products;
+  const displayed = preorderOnly ? products.filter((p) => p.is_preorder) : products;
+  const heading = preorderOnly ? 'Pre-Order' : activeCategory ? (categoryLabel(activeCategory) ?? activeCategory) : 'All Pieces';
 
   return (
     <main className="pt-[60px]">
       {/* Page header */}
       <div className="border-b border-white/10 px-5 md:px-10 pt-12 pb-6">
         <p className="tag mb-3">Catalogue</p>
-        <h1 className="heading-xl">
-          {activeCategory ? CATS.find(c => c.id === activeCategory)?.label : 'All Pieces'}
-        </h1>
+        <h1 className="heading-xl">{heading}</h1>
       </div>
 
       {/* Category filters */}
       <div className="flex border-b border-white/10 overflow-x-auto no-scrollbar">
-        {CATS.map(cat => (
+        {CATS.map((cat) => (
           <button
             key={cat.id}
             onClick={() => {
               const p = new URLSearchParams(searchParams);
-              cat.id ? p.set('category', cat.id) : p.delete('category');
+              if (cat.id) p.set('category', cat.id); else p.delete('category');
               p.delete('preorder');
               setSearchParams(p);
             }}
             className={`shrink-0 font-mono text-[11px] tracking-widest uppercase px-6 py-4 border-r border-white/10 transition-colors
-              ${activeCategory === cat.id ? 'bg-white text-black' : 'text-white/40 hover:text-white'}`}
+              ${activeCategory === cat.id && !preorderOnly ? 'bg-white text-black' : 'text-white/40 hover:text-white'}`}
           >
             {cat.label}
           </button>
         ))}
         <button
-          onClick={() => { const p = new URLSearchParams(); p.set('preorder','true'); setSearchParams(p); }}
+          onClick={() => { const p = new URLSearchParams(); p.set('preorder', 'true'); setSearchParams(p); }}
           className={`shrink-0 font-mono text-[11px] tracking-widest uppercase px-6 py-4 transition-colors
-            ${searchParams.get('preorder') === 'true' ? 'bg-white text-black' : 'text-white/40 hover:text-white'}`}
+            ${preorderOnly ? 'bg-white text-black' : 'text-white/40 hover:text-white'}`}
         >
           Pre-Order
         </button>
@@ -72,10 +71,15 @@ export default function Shop() {
 
       {/* Grid */}
       {loading ? (
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 border-t border-white/10">
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 border-t border-white/10" aria-busy="true">
           {Array.from({ length: 8 }).map((_, i) => (
             <div key={i} className="aspect-product bg-zinc-950 animate-pulse border-r border-b border-white/10" />
           ))}
+        </div>
+      ) : error ? (
+        <div className="flex flex-col items-center justify-center py-32 gap-4 px-6 text-center">
+          <p role="alert" className="font-mono text-xs tracking-widest uppercase text-red-400">{error}</p>
+          <button className="btn-ghost" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
         </div>
       ) : displayed.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-32 gap-4">

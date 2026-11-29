@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom';
+import { CATEGORIES } from '../../constants/categories';
 
 export function Footer() {
   const year = new Date().getFullYear();
@@ -6,7 +7,7 @@ export function Footer() {
     <footer className="border-t border-white/10 mt-32">
       <div className="grid grid-cols-2 md:grid-cols-4 border-b border-white/10">
         {[
-          { heading: 'Shop', links: [['All Pieces','/shop'],['Boss','/shop?category=boss'],['Baddie','/shop?category=baddie'],['Ankara','/shop?category=ankara'],['Refined','/shop?category=refined'],['Raw','/shop?category=raw'],['Custom','/shop?category=custom'],['Accessories','/shop?category=accessories']] },
+          { heading: 'Shop', links: [['All Pieces','/shop'], ...CATEGORIES.map((c) => [c.label, `/shop?category=${c.id}`])] },
           { heading: 'Brand', links: [['Our Model','/'],['Pre-Orders','/shop?preorder=true'],['Size Guide','/'],['Care Guide','/']] },
           { heading: 'Orders', links: [['Track Order','/orders'],['Returns','/'],['Contact','/']] },
           { heading: 'Connect', links: [['Instagram','https://instagram.com'],['WhatsApp','https://wa.me/'],['Newsletter','/']] },
