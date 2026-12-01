@@ -7,7 +7,7 @@ export interface TxConn {
   commit(): Promise<void>;
   rollback(): Promise<void>;
   release(): void;
-  execute(sql: string, params?: unknown[]): Promise<[any, unknown]>;
+  execute(sql: string, params?: (string | number | boolean | Date | Buffer | null)[]): Promise<[any, unknown]>;
 }
 
 export interface NewOrder {

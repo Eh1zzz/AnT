@@ -1,6 +1,7 @@
 import { pool, query, queryOne, execute } from '../config/db';
 import { createOrderWithReservation, cancelUnpaidOrder } from './orderTx';
 import type { CartLine } from '../utils/validate';
+import type { PoolConnection } from 'mysql2/promise';
 
 export interface Order {
   id: number; user_id: number; total_amount: number;
